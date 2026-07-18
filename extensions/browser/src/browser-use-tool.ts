@@ -18,6 +18,9 @@ const BROWSER_USE_BIN = "browser-use";
 // Cloud browsers bill until stopped; the API-side timeout caps orphaned
 // browsers (crashed process, missed stop) at this many minutes.
 const CLOUD_BROWSER_TIMEOUT_MINUTES = 60;
+// Provisioning happens under eval/parallel fan-out where transient 429/5xx are
+// routine; a failed one-shot POST would score an entire task as failed.
+const PROVISION_RETRY_DELAYS_MS = [2_000, 5_000];
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const MAX_CALL_TIMEOUT_MS = 900_000;
 // Bounded-by-default output: page dumps re-billed every later model turn are
@@ -33,12 +36,16 @@ const AUTH_HINT =
   "Browser Use Cloud auth required. Set BROWSER_USE_API_KEY or run `browser-use auth login`.";
 
 type CloudBrowserSession = {
-  browserId: string;
   cdpUrl: string;
-  liveUrl?: string;
   daemonName: string;
   startedAtMs: number;
-};
+} & ({ source: "provisioned"; browserId: string; liveUrl?: string } | { source: "external" });
+
+function describeSessionBrowser(session: CloudBrowserSession): string {
+  return session.source === "external"
+    ? "external browser (BU_CDP_URL)"
+    : `cloud browser ${session.browserId}${session.liveUrl ? ` (live view: ${session.liveUrl})` : ""}`;
+}
 
 // Process-local session registry. Daemon names embed the pid, so a restarted
 // gateway never adopts a stale daemon pointing at a dead cloud browser; the
@@ -111,6 +118,50 @@ async function browserUseApiRequest(params: {
   }
 }
 
+function resolveCloudTimeoutMinutes(): number {
+  const raw = Number.parseInt(process.env.BU_CLOUD_TIMEOUT_MINUTES ?? "", 10);
+  return Number.isFinite(raw) && raw >= 1 && raw <= 240 ? raw : CLOUD_BROWSER_TIMEOUT_MINUTES;
+}
+
+async function provisionCloudBrowser(apiKey: string): Promise<{
+  id: string;
+  cdpUrl: string;
+  liveUrl?: string;
+}> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= PROVISION_RETRY_DELAYS_MS.length; attempt += 1) {
+    try {
+      const browser = (await browserUseApiRequest({
+        apiKey,
+        method: "POST",
+        path: "/browsers",
+        body: { timeout: resolveCloudTimeoutMinutes() },
+      })) as { id?: unknown; cdpUrl?: unknown; liveUrl?: unknown };
+      if (typeof browser.id !== "string" || typeof browser.cdpUrl !== "string") {
+        throw new Error(
+          "Browser Use API returned an unexpected browser payload (missing id/cdpUrl).",
+        );
+      }
+      return {
+        id: browser.id,
+        cdpUrl: browser.cdpUrl,
+        ...(typeof browser.liveUrl === "string" ? { liveUrl: browser.liveUrl } : {}),
+      };
+    } catch (error) {
+      lastError = error;
+      const message = error instanceof Error ? error.message : String(error);
+      const status = /failed \((\d{3})\)/.exec(message)?.[1];
+      const retryable = !status || status === "429" || status.startsWith("5");
+      const delay = PROVISION_RETRY_DELAYS_MS[attempt];
+      if (!retryable || delay === undefined) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
 async function ensureCloudSession(sessionKey: string | undefined): Promise<{
   session: CloudBrowserSession;
   started: boolean;
@@ -120,24 +171,32 @@ async function ensureCloudSession(sessionKey: string | undefined): Promise<{
   if (existing) {
     return { session: existing, started: false };
   }
+  const daemonName = daemonNameForSession(sessionKey);
+  // BYO browser: an externally provisioned CDP endpoint (eval platforms, local
+  // Chromium) short-circuits provisioning; its lifecycle stays with the owner,
+  // so stop only detaches the daemon and never PATCHes the browser.
+  const externalCdpUrl = process.env.BU_CDP_URL?.trim();
+  if (externalCdpUrl) {
+    const session: CloudBrowserSession = {
+      source: "external",
+      cdpUrl: externalCdpUrl,
+      daemonName,
+      startedAtMs: Date.now(),
+    };
+    cloudSessions.set(key, session);
+    return { session, started: true };
+  }
   const apiKey = await resolveApiKey();
   if (!apiKey) {
     throw new Error(AUTH_HINT);
   }
-  const browser = (await browserUseApiRequest({
-    apiKey,
-    method: "POST",
-    path: "/browsers",
-    body: { timeout: CLOUD_BROWSER_TIMEOUT_MINUTES },
-  })) as { id?: unknown; cdpUrl?: unknown; liveUrl?: unknown };
-  if (typeof browser.id !== "string" || typeof browser.cdpUrl !== "string") {
-    throw new Error("Browser Use API returned an unexpected browser payload (missing id/cdpUrl).");
-  }
+  const browser = await provisionCloudBrowser(apiKey);
   const session: CloudBrowserSession = {
+    source: "provisioned",
     browserId: browser.id,
     cdpUrl: browser.cdpUrl,
-    ...(typeof browser.liveUrl === "string" ? { liveUrl: browser.liveUrl } : {}),
-    daemonName: daemonNameForSession(sessionKey),
+    ...(browser.liveUrl ? { liveUrl: browser.liveUrl } : {}),
+    daemonName,
     startedAtMs: Date.now(),
   };
   cloudSessions.set(key, session);
@@ -168,7 +227,12 @@ async function runBrowserUseCli(params: {
         // the operator's local Chrome, which this tool must never do.
         BU_NAME: params.session.daemonName,
         BU_CDP_URL: params.session.cdpUrl,
-        BU_BROWSER_ID: params.session.browserId,
+        // Only provisioned browsers carry an id; the daemon uses it to PATCH
+        // the billing stop on clean shutdown, which must not fire for
+        // externally owned browsers.
+        ...(params.session.source === "provisioned"
+          ? { BU_BROWSER_ID: params.session.browserId }
+          : {}),
       },
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -225,11 +289,16 @@ function pythonStringLiteral(value: string): string {
   return JSON.stringify(value);
 }
 
+function sessionDetails(session: CloudBrowserSession) {
+  return session.source === "provisioned"
+    ? { browserId: session.browserId, ...(session.liveUrl ? { liveUrl: session.liveUrl } : {}) }
+    : { externalBrowser: true };
+}
+
 function cliResultDetails(action: string, session: CloudBrowserSession, run: CliRunResult) {
   return {
     action,
-    browserId: session.browserId,
-    ...(session.liveUrl ? { liveUrl: session.liveUrl } : {}),
+    ...sessionDetails(session),
     daemon: session.daemonName,
     exitCode: run.exitCode,
     timedOut: run.timedOut,
@@ -269,7 +338,9 @@ function startedBanner(session: CloudBrowserSession, started: boolean): string {
   if (!started) {
     return "";
   }
-  return `Started cloud browser ${session.browserId}${session.liveUrl ? ` (live view: ${session.liveUrl})` : ""}.\n`;
+  return session.source === "external"
+    ? "Attached to external browser (BU_CDP_URL).\n"
+    : `Started ${describeSessionBrowser(session)}.\n`;
 }
 
 async function stopCloudSession(sessionKey: string | undefined): Promise<string> {
@@ -292,27 +363,36 @@ async function stopCloudSession(sessionKey: string | undefined): Promise<string>
       `daemon shutdown skipped: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  // Authoritative billing stop, even if the daemon was already gone.
-  try {
-    const apiKey = await resolveApiKey();
-    if (apiKey) {
-      await browserUseApiRequest({
-        apiKey,
-        method: "PATCH",
-        path: `/browsers/${session.browserId}`,
-        body: { action: "stop" },
-      });
+  // Authoritative billing stop, even if the daemon was already gone. External
+  // browsers are owned by whoever provisioned them — never stop those.
+  if (session.source === "provisioned") {
+    try {
+      const apiKey = await resolveApiKey();
+      if (apiKey) {
+        await browserUseApiRequest({
+          apiKey,
+          method: "PATCH",
+          path: `/browsers/${session.browserId}`,
+          body: { action: "stop" },
+        });
+      }
+    } catch (error) {
+      notes.push(`API stop failed: ${error instanceof Error ? error.message : String(error)}`);
     }
-  } catch (error) {
-    notes.push(`API stop failed: ${error instanceof Error ? error.message : String(error)}`);
   }
   const noteText = notes.length > 0 ? ` (${notes.join("; ")})` : "";
-  return `Stopped cloud browser ${session.browserId}.${noteText}`;
+  return session.source === "external"
+    ? `Detached from external browser.${noteText}`
+    : `Stopped cloud browser ${session.browserId}.${noteText}`;
 }
 
 /** Create the Browser Use CLI-backed browser tool. */
-export function createBrowserTool(opts?: { agentSessionKey?: string }): AnyAgentTool {
+export function createBrowserTool(opts?: {
+  agentSessionKey?: string;
+  workspaceDir?: string;
+}): AnyAgentTool {
   const sessionKey = opts?.agentSessionKey;
+  const workspaceDir = opts?.workspaceDir;
   return {
     label: "Browser",
     name: "browser",
@@ -337,28 +417,31 @@ export function createBrowserTool(opts?: { agentSessionKey?: string }): AnyAgent
       switch (action) {
         case "status": {
           const session = cloudSessions.get(sessionKey ?? "default");
+          const externalConfigured = Boolean(process.env.BU_CDP_URL?.trim());
           const authConfigured = Boolean(await resolveApiKey());
           const lines = [
-            `Cloud auth: ${authConfigured ? "configured" : `missing — ${AUTH_HINT}`}`,
+            externalConfigured
+              ? "Browser source: external (BU_CDP_URL set; provisioning disabled)."
+              : `Cloud auth: ${authConfigured ? "configured" : `missing — ${AUTH_HINT}`}`,
             session
-              ? `Cloud browser: ${session.browserId} (started ${new Date(session.startedAtMs).toISOString()}${session.liveUrl ? `, live view: ${session.liveUrl}` : ""})`
-              : "Cloud browser: none for this session (starts automatically on first use).",
+              ? `Browser: ${describeSessionBrowser(session)} (since ${new Date(session.startedAtMs).toISOString()})`
+              : "Browser: none for this session (starts automatically on first use).",
           ];
           return textToolResult(lines.join("\n"), {
             action,
             authConfigured,
-            ...(session ? { browserId: session.browserId, liveUrl: session.liveUrl } : {}),
+            externalConfigured,
+            ...(session ? sessionDetails(session) : {}),
           });
         }
         case "start": {
           const { session, started } = await ensureCloudSession(sessionKey);
           const text = started
-            ? `Started cloud browser ${session.browserId}${session.liveUrl ? ` (live view: ${session.liveUrl})` : ""}.`
-            : `Cloud browser already running: ${session.browserId}${session.liveUrl ? ` (live view: ${session.liveUrl})` : ""}.`;
+            ? startedBanner(session, true).trim()
+            : `Already running: ${describeSessionBrowser(session)}.`;
           return textToolResult(text, {
             action,
-            browserId: session.browserId,
-            ...(session.liveUrl ? { liveUrl: session.liveUrl } : {}),
+            ...sessionDetails(session),
             started,
           });
         }
@@ -393,9 +476,13 @@ export function createBrowserTool(opts?: { agentSessionKey?: string }): AnyAgent
           );
         }
         case "screenshot": {
+          // Prefer the agent workspace so screenshots survive as evidence
+          // (eval judges and users read the workspace, not the OS tmpdir).
+          const shotDir = workspaceDir ?? os.tmpdir();
+          await fs.mkdir(shotDir, { recursive: true });
           const shotPath = path.join(
-            os.tmpdir(),
-            `openclaw-browser-use-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`,
+            shotDir,
+            `browser-screenshot-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`,
           );
           const fullPage = params.fullPage === true;
           const code = `capture_screenshot(${pythonStringLiteral(shotPath)}, full=${fullPage ? "True" : "False"})\nprint("saved")`;

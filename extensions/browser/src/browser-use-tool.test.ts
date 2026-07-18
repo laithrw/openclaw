@@ -56,9 +56,16 @@ const savedEnv: Record<string, string | undefined> = {};
 
 describe("browser-use tool", () => {
   beforeEach(() => {
-    for (const key of ["BROWSER_USE_API_KEY", "XDG_CONFIG_HOME"]) {
+    for (const key of [
+      "BROWSER_USE_API_KEY",
+      "XDG_CONFIG_HOME",
+      "BU_CDP_URL",
+      "BU_CLOUD_TIMEOUT_MINUTES",
+    ]) {
       savedEnv[key] = process.env[key];
     }
+    // Provisioning tests must not be short-circuited by an ambient override.
+    delete process.env.BU_CDP_URL;
   });
 
   afterEach(() => {
@@ -185,6 +192,52 @@ describe("browser-use tool", () => {
     expect((result.content[0] as { text: string }).text).toContain("No cloud browser");
     expect(spawnMock).not.toHaveBeenCalled();
   });
+
+  it("attaches to an external BU_CDP_URL browser without provisioning or stopping it", async () => {
+    process.env.BU_CDP_URL = "http://127.0.0.1:9222";
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const children = stubSpawnSuccess("ok\n");
+    const tool = createBrowserTool({ agentSessionKey: "t-external" });
+
+    const result = await tool.execute(
+      "e1",
+      { action: "exec", code: "print(1)" },
+      undefined,
+      undefined,
+    );
+    const text = (result.content[0] as { text: string }).text;
+    expect(text).toContain("Attached to external browser");
+    expect(children[0]?.env?.BU_CDP_URL).toBe("http://127.0.0.1:9222");
+    expect(children[0]?.env?.BU_BROWSER_ID).toBeUndefined();
+
+    const stop = await tool.execute("e2", { action: "stop" }, undefined, undefined);
+    expect((stop.content[0] as { text: string }).text).toContain("Detached from external browser");
+    // Lifecycle belongs to the external owner: no provisioning, no PATCH stop.
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("retries transient provisioning failures and honors the timeout knob", async () => {
+    process.env.BROWSER_USE_API_KEY = "test-key";
+    process.env.BU_CLOUD_TIMEOUT_MINUTES = "30";
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("rate limited", { status: 429 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ id: "bw-retry-1", cdpUrl: "https://cdp.browser-use.test/retry" }),
+          { status: 200 },
+        ),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    stubSpawnSuccess("ok\n");
+    const tool = createBrowserTool({ agentSessionKey: "t-retry" });
+    const result = await tool.execute("r1", { action: "start" }, undefined, undefined);
+    expect((result.content[0] as { text: string }).text).toContain("bw-retry-1");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const body = JSON.parse(String((fetchMock.mock.calls[0]?.[1] as RequestInit).body));
+    expect(body).toEqual({ timeout: 30 });
+  }, 15_000);
 
   it("stop shuts down the daemon and PATCHes the cloud browser", async () => {
     process.env.BROWSER_USE_API_KEY = "test-key";

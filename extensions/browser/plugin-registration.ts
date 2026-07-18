@@ -40,7 +40,10 @@ const BROWSER_CLI_DESCRIPTOR = {
   hasSubcommands: true,
 };
 
-function createLazyBrowserTool(opts?: { agentSessionKey?: string }): AnyAgentTool {
+function createLazyBrowserTool(opts?: {
+  agentSessionKey?: string;
+  workspaceDir?: string;
+}): AnyAgentTool {
   return {
     label: "Browser",
     name: "browser",
@@ -56,8 +59,12 @@ function createLazyBrowserTool(opts?: { agentSessionKey?: string }): AnyAgentToo
 
 function createBrowserToolOptions(ctx: OpenClawPluginToolContext): {
   agentSessionKey?: string;
+  workspaceDir?: string;
 } {
-  return ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {};
+  return {
+    ...(ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {}),
+    ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
+  };
 }
 
 /** Browser plugin reload policy. */
