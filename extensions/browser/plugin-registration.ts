@@ -18,8 +18,7 @@ import {
   BROWSER_REQUEST_GATEWAY_METHOD,
   BROWSER_REQUEST_GATEWAY_SCOPE,
 } from "./src/browser-gateway-contract.js";
-import { describeBrowserTool } from "./src/browser-tool-description.js";
-import { BrowserToolSchema } from "./src/browser-tool.schema.js";
+import { BrowserUseToolSchema, describeBrowserUseTool } from "./src/browser-use-tool.schema.js";
 import {
   configureSystemProfileImportStateStore,
   type SystemProfileImportState,
@@ -35,52 +34,18 @@ function isTruthyEnvValue(value: string | undefined): boolean {
   return /^(?:1|true|yes|on)$/iu.test(value?.trim() ?? "");
 }
 
-function deriveChatTypeFromSessionKey(
-  sessionKey: string | undefined,
-): "direct" | "group" | "channel" | undefined {
-  const tokens = new Set(sessionKey?.toLowerCase().split(":").filter(Boolean) ?? []);
-  if (tokens.has("group")) {
-    return "group";
-  }
-  if (tokens.has("channel")) {
-    return "channel";
-  }
-  if (tokens.has("direct") || tokens.has("dm")) {
-    return "direct";
-  }
-  return undefined;
-}
-
 const BROWSER_CLI_DESCRIPTOR = {
   name: "browser",
   description: "Manage OpenClaw's dedicated browser (Chrome/Chromium)",
   hasSubcommands: true,
 };
 
-function createLazyBrowserTool(opts?: {
-  sandboxBridgeUrl?: string;
-  allowHostControl?: boolean;
-  agentSessionKey?: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  activeModel?: {
-    provider?: string;
-    model?: string;
-  };
-  mediaScope?: {
-    sessionKey?: string;
-    channel?: string;
-    chatType?: string;
-  };
-}): AnyAgentTool {
-  const targetDefault = opts?.sandboxBridgeUrl ? "sandbox" : "host";
-  const hostHint =
-    opts?.allowHostControl === false ? "Host target blocked by policy." : "Host target allowed.";
+function createLazyBrowserTool(opts?: { agentSessionKey?: string }): AnyAgentTool {
   return {
     label: "Browser",
     name: "browser",
-    description: describeBrowserTool({ targetDefault, hostHint }),
-    parameters: BrowserToolSchema,
+    description: describeBrowserUseTool(),
+    parameters: BrowserUseToolSchema,
     execute: async (toolCallId, args, signal, onUpdate) => {
       const { createBrowserTool } = await loadBrowserRegistrationRuntimeModule();
       const tool = createBrowserTool(opts);
@@ -90,49 +55,9 @@ function createLazyBrowserTool(opts?: {
 }
 
 function createBrowserToolOptions(ctx: OpenClawPluginToolContext): {
-  sandboxBridgeUrl?: string;
-  allowHostControl?: boolean;
   agentSessionKey?: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  activeModel?: {
-    provider?: string;
-    model?: string;
-  };
-  mediaScope?: {
-    sessionKey?: string;
-    channel?: string;
-    chatType?: string;
-  };
 } {
-  const mediaChannel = ctx.deliveryContext?.channel ?? ctx.messageChannel;
-  const mediaChatType = deriveChatTypeFromSessionKey(ctx.sessionKey);
-  return {
-    ...(ctx.browser?.sandboxBridgeUrl ? { sandboxBridgeUrl: ctx.browser.sandboxBridgeUrl } : {}),
-    ...(ctx.browser?.allowHostControl !== undefined
-      ? { allowHostControl: ctx.browser.allowHostControl }
-      : {}),
-    ...(ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {}),
-    ...(ctx.agentDir ? { agentDir: ctx.agentDir } : {}),
-    ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
-    ...(ctx.activeModel?.provider || ctx.activeModel?.modelId
-      ? {
-          activeModel: {
-            provider: ctx.activeModel.provider,
-            model: ctx.activeModel.modelId,
-          },
-        }
-      : {}),
-    ...(ctx.sessionKey || mediaChannel
-      ? {
-          mediaScope: {
-            ...(ctx.sessionKey ? { sessionKey: ctx.sessionKey } : {}),
-            ...(mediaChannel ? { channel: mediaChannel } : {}),
-            ...(mediaChatType ? { chatType: mediaChatType } : {}),
-          },
-        }
-      : {}),
-  };
+  return ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {};
 }
 
 /** Browser plugin reload policy. */
