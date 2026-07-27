@@ -18,13 +18,18 @@ import {
   calculateCost,
   clampThinkingLevel,
 } from "../model-utils.js";
+import {
+  resolveOpenAICompletionsCompat,
+  type ResolvedOpenAICompletionsCompat,
+} from "../transports/openai-completions-compat.js";
+import { resolveOpenAIReasoningEffortMap } from "../transports/openai-reasoning-compat.js";
+import { transportAbortError } from "../transports/transport-stream-shared.js";
 import type {
   AssistantMessage,
   CacheRetention,
   Context,
   Message,
   Model,
-  OpenAICompletionsCompat,
   SimpleStreamOptions,
   StreamFunction,
   StreamOptions,
@@ -33,9 +38,16 @@ import type {
   Tool,
   ToolCall,
 } from "../types.js";
+import {
+  clearPendingCommentaryText,
+  rememberPendingCommentaryTags,
+  tagPendingCommentaryText,
+  type PendingCommentaryTags,
+} from "../utils/assistant-text-phase.js";
 import { AssistantMessageEventStream } from "../utils/event-stream.js";
 import { headersToRecord } from "../utils/headers.js";
 import { parseStreamingJson } from "../utils/json-parse.js";
+import { formatProviderError } from "../utils/provider-error.js";
 import { createReasoningTagTextPartitioner } from "../utils/reasoning-tag-text-partitioner.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.js";
 import {
@@ -52,6 +64,10 @@ import { resolveCacheRetention } from "./cache-retention.js";
 import { isCloudflareProvider, resolveCloudflareBaseUrl } from "./cloudflare.js";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.js";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.js";
+import {
+  resolveOpenAICompletionsResponseFormat,
+  shouldOmitOllamaCompatResponseFormat,
+} from "./openai-response-format.js";
 import { mapOpenAIStopReason } from "./openai-stop-reason.js";
 import {
   projectOpenAITools,
@@ -117,12 +133,25 @@ interface OpenAICompatCacheControl {
   ttl?: string;
 }
 
-type ResolvedOpenAICompletionsCompat = Omit<
-  Required<OpenAICompletionsCompat>,
-  "cacheControlFormat"
-> & {
-  cacheControlFormat?: OpenAICompletionsCompat["cacheControlFormat"];
+type EncryptedReasoningDetail = {
+  type: "reasoning.encrypted";
+  id: string;
+  data: string;
 };
+
+function isEncryptedReasoningDetail(detail: unknown): detail is EncryptedReasoningDetail {
+  if (typeof detail !== "object" || detail === null) {
+    return false;
+  }
+  const candidate = detail as Record<string, unknown>;
+  return (
+    candidate.type === "reasoning.encrypted" &&
+    typeof candidate.id === "string" &&
+    candidate.id.length > 0 &&
+    typeof candidate.data === "string" &&
+    candidate.data.length > 0
+  );
+}
 
 type ChatCompletionInstructionMessageParam =
   | ChatCompletionDeveloperMessageParam
@@ -160,11 +189,12 @@ export const streamOpenAICompletions: StreamFunction<
       stopReason: "stop",
       timestamp: Date.now(),
     };
+    const provisionalCommentaryTags: PendingCommentaryTags = new Map();
 
     let firstEventAbort: ReturnType<typeof createFirstStreamEventAbortController> | undefined;
     try {
       const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
-      const compat = getCompat(model);
+      const compat = resolveOpenAICompletionsCompat(model);
       const cacheRetention = resolveCacheRetention(options?.cacheRetention);
       const cacheSessionId = cacheRetention === "none" ? undefined : options?.sessionId;
       const client = createClient(model, context, apiKey, options?.headers, cacheSessionId, compat);
@@ -177,7 +207,7 @@ export const streamOpenAICompletions: StreamFunction<
       const requestOptions = {
         signal: firstEventAbort.signal,
         ...(options?.timeoutMs !== undefined ? { timeout: options.timeoutMs } : {}),
-        ...(options?.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+        maxRetries: options?.maxRetries ?? 0,
       };
       const { data: openaiStream, response } = await client.chat.completions
         .create(
@@ -206,6 +236,7 @@ export const streamOpenAICompletions: StreamFunction<
       const toolCallBlocksByIndex = new Map<number, StreamingToolCallBlock>();
       const toolCallBlocksById = new Map<string, StreamingToolCallBlock>();
       const toolCallBlocksByFirstId = new Map<string, StreamingToolCallBlock>();
+      const pendingReasoningDetailsByToolCallId = new Map<string, string>();
       const blocks = output.content as StreamingBlock[];
       // A block can be finished mid-stream (native reasoning sealed at the
       // text-lane transition) and again by the end-of-stream loop; guard so its
@@ -218,8 +249,16 @@ export const streamOpenAICompletions: StreamFunction<
       };
       const getContentIndex = (block: StreamingBlock) => contentIndices.get(block) ?? -1;
       const rememberFirstToolCallById = (id: string, block: StreamingToolCallBlock) => {
-        if (!toolCallBlocksByFirstId.has(id)) {
-          toolCallBlocksByFirstId.set(id, block);
+        if (toolCallBlocksByFirstId.has(id)) {
+          return;
+        }
+        toolCallBlocksByFirstId.set(id, block);
+        // Some gateways emit encrypted reasoning before the referenced call.
+        // Attach it once the first matching block exists so replay stays intact.
+        const pendingDetail = pendingReasoningDetailsByToolCallId.get(id);
+        if (pendingDetail) {
+          block.thoughtSignature = pendingDetail;
+          pendingReasoningDetailsByToolCallId.delete(id);
         }
       };
       const finishBlock = (block: StreamingBlock) => {
@@ -472,11 +511,15 @@ export const streamOpenAICompletions: StreamFunction<
             appendPartitionedContent(refusalText, Boolean(foundReasoningField));
           }
 
-          if (choiceDelta.tool_calls) {
+          if (choiceDelta.tool_calls && choiceDelta.tool_calls.length > 0) {
             flushPartitionedContent();
             // The tool-call lane is also a reasoning boundary; seal the thought
             // before toolcall_start so thinking_end never trails the action.
             sealNativeReasoningBeforeText();
+            rememberPendingCommentaryTags(
+              provisionalCommentaryTags,
+              tagPendingCommentaryText(output.content),
+            );
             for (const toolCall of choiceDelta.tool_calls) {
               const block = ensureToolCallBlock(toolCall);
               if (!block.id && toolCall.id) {
@@ -505,12 +548,15 @@ export const streamOpenAICompletions: StreamFunction<
 
           const reasoningDetails = (choiceDelta as { reasoning_details?: unknown })
             .reasoning_details;
-          if (reasoningDetails && Array.isArray(reasoningDetails)) {
+          if (Array.isArray(reasoningDetails)) {
             for (const detail of reasoningDetails) {
-              if (detail.type === "reasoning.encrypted" && detail.id && detail.data) {
+              if (isEncryptedReasoningDetail(detail)) {
+                const serializedDetail = JSON.stringify(detail);
                 const matchingToolCall = toolCallBlocksByFirstId.get(detail.id);
                 if (matchingToolCall) {
-                  matchingToolCall.thoughtSignature = JSON.stringify(detail);
+                  matchingToolCall.thoughtSignature = serializedDetail;
+                } else {
+                  pendingReasoningDetailsByToolCallId.set(detail.id, serializedDetail);
                 }
               }
             }
@@ -524,7 +570,7 @@ export const streamOpenAICompletions: StreamFunction<
         finishBlock(block);
       }
       if (options?.signal?.aborted) {
-        throw new Error("Request was aborted");
+        throw transportAbortError(options.signal);
       }
 
       if (output.stopReason === "aborted") {
@@ -550,6 +596,12 @@ export const streamOpenAICompletions: StreamFunction<
       if (hasToolCalls && output.stopReason !== "toolUse") {
         output.content = output.content.filter((block) => block.type !== "toolCall");
       }
+      if (output.stopReason !== "toolUse") {
+        clearPendingCommentaryText(provisionalCommentaryTags);
+      }
+      if (output.stopReason === "toolUse") {
+        tagPendingCommentaryText(output.content);
+      }
 
       stream.push({ type: "done", reason: output.stopReason, message: output });
       stream.end();
@@ -561,11 +613,11 @@ export const streamOpenAICompletions: StreamFunction<
         delete (block as { streamIndex?: number }).streamIndex;
       }
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
-      output.errorMessage = error instanceof Error ? error.message : JSON.stringify(error);
+      output.errorMessage = formatProviderError(error);
       // Some providers via OpenRouter give additional information in this field.
       const rawMetadata = (error as { error?: { metadata?: { raw?: string } } })?.error?.metadata
         ?.raw;
-      if (rawMetadata) {
+      if (rawMetadata && !output.errorMessage.includes(rawMetadata)) {
         output.errorMessage += `\n${rawMetadata}`;
       }
       stream.push({ type: "error", reason: output.stopReason, error: output });
@@ -612,7 +664,7 @@ function createClient(
   apiKey?: string,
   optionsHeaders?: Record<string, string>,
   sessionId?: string,
-  compat: ResolvedOpenAICompletionsCompat = getCompat(model),
+  compat: ResolvedOpenAICompletionsCompat = resolveOpenAICompletionsCompat(model),
 ) {
   if (!apiKey) {
     throw new Error(`No API key for provider: ${model.provider}`);
@@ -628,10 +680,14 @@ function createClient(
     Object.assign(headers, copilotHeaders);
   }
 
-  if (sessionId && compat.sendSessionAffinityHeaders) {
-    headers.session_id = sessionId;
-    headers["x-client-request-id"] = sessionId;
-    headers["x-session-affinity"] = sessionId;
+  if (sessionId && compat.sessionAffinity !== "none") {
+    if (compat.sessionAffinity === "openrouter") {
+      headers["x-session-id"] = sessionId;
+    } else {
+      headers.session_id = sessionId;
+      headers["x-client-request-id"] = sessionId;
+      headers["x-session-affinity"] = sessionId;
+    }
   }
 
   // Merge options headers last so they can override defaults
@@ -662,7 +718,7 @@ function buildParams(
   model: Model<"openai-completions">,
   context: Context,
   options?: OpenAICompletionsOptions,
-  compat: ResolvedOpenAICompletionsCompat = getCompat(model),
+  compat: ResolvedOpenAICompletionsCompat = resolveOpenAICompletionsCompat(model),
   cacheRetention: CacheRetention = resolveCacheRetention(options?.cacheRetention),
 ) {
   const cacheControl = getCompatCacheControl(compat, cacheRetention);
@@ -676,9 +732,10 @@ function buildParams(
 
   type ChatCompletionRequestParams = Omit<
     OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming,
-    "reasoning_effort"
+    "reasoning_effort" | "response_format"
   > & {
     reasoning_effort?: string;
+    response_format?: Record<string, unknown>;
     stream_options?: { include_usage: boolean };
     max_tokens?: number;
     prompt_cache_key?: string;
@@ -686,7 +743,7 @@ function buildParams(
     tool_stream?: boolean;
     enable_thinking?: boolean;
     chat_template_kwargs?: { enable_thinking: boolean; preserve_thinking: boolean };
-    thinking?: { type: string };
+    thinking?: { type: string; clear_thinking?: boolean };
     provider?: unknown;
     providerOptions?: unknown;
   };
@@ -733,6 +790,24 @@ function buildParams(
     params.stop = options.stop;
   }
 
+  const requestedResponseFormat = options?.responseFormat;
+  const responseFormat =
+    requestedResponseFormat === undefined
+      ? undefined
+      : resolveOpenAICompletionsResponseFormat(
+          shouldOmitOllamaCompatResponseFormat({
+            provider: model.provider,
+            baseUrl: model.baseUrl,
+            hasTools: () => Boolean(context.tools?.length),
+          })
+            ? undefined
+            : requestedResponseFormat,
+          compat.supportsJsonSchemaResponseFormat,
+        );
+  if (responseFormat !== undefined) {
+    params.response_format = responseFormat;
+  }
+
   let toolProjection: OpenAIToolProjection | undefined;
   if (context.tools) {
     const converted = convertTools(context.tools, compat);
@@ -764,55 +839,63 @@ function buildParams(
     }
   }
 
+  // Provider compat is authoritative; keep model-level and literal values as fallbacks
+  // for catalogs that have not adopted reasoningEffortMap.
+  const reasoningEffortMap = resolveOpenAIReasoningEffortMap(model);
+  const reasoningEffort =
+    options?.reasoningEffort === undefined
+      ? undefined
+      : (reasoningEffortMap[options.reasoningEffort] ??
+        model.thinkingLevelMap?.[options.reasoningEffort] ??
+        options.reasoningEffort);
+  const reasoningEnabled = reasoningEffort !== undefined;
+  const offReasoningEffort = reasoningEffortMap.off ?? model.thinkingLevelMap?.off;
+
   if (compat.thinkingFormat === "zai" && model.reasoning) {
-    params.thinking = { type: options?.reasoningEffort ? "enabled" : "disabled" };
+    params.thinking = reasoningEnabled
+      ? { type: "enabled", clear_thinking: false }
+      : { type: "disabled" };
   } else if (compat.thinkingFormat === "qwen" && model.reasoning) {
-    params.enable_thinking = Boolean(options?.reasoningEffort);
+    params.enable_thinking = reasoningEnabled;
   } else if (compat.thinkingFormat === "qwen-chat-template" && model.reasoning) {
     params.chat_template_kwargs = {
-      enable_thinking: Boolean(options?.reasoningEffort),
+      enable_thinking: reasoningEnabled,
       preserve_thinking: true,
     };
   } else if (compat.thinkingFormat === "deepseek" && model.reasoning) {
-    params.thinking = { type: options?.reasoningEffort ? "enabled" : "disabled" };
-    if (options?.reasoningEffort && compat.supportsReasoningEffort) {
-      params.reasoning_effort =
-        model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+    params.thinking = { type: reasoningEnabled ? "enabled" : "disabled" };
+    if (reasoningEnabled && compat.supportsReasoningEffort) {
+      params.reasoning_effort = reasoningEffort;
     }
   } else if (compat.thinkingFormat === "openrouter" && model.reasoning) {
     // OpenRouter normalizes reasoning across providers via a nested reasoning object.
     const openRouterParams = params as typeof params & { reasoning?: { effort?: string } };
-    if (options?.reasoningEffort) {
-      openRouterParams.reasoning = {
-        effort: model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort,
-      };
-    } else if (model.thinkingLevelMap?.off !== null) {
-      openRouterParams.reasoning = { effort: model.thinkingLevelMap?.off ?? "none" };
+    if (reasoningEnabled) {
+      openRouterParams.reasoning = { effort: reasoningEffort };
+    } else if (offReasoningEffort !== null) {
+      openRouterParams.reasoning = { effort: offReasoningEffort ?? "none" };
     }
   } else if (compat.thinkingFormat === "together" && model.reasoning) {
     const togetherParams = params as Omit<typeof params, "reasoning_effort"> & {
       reasoning?: { enabled: boolean };
       reasoning_effort?: string;
     };
-    togetherParams.reasoning = { enabled: Boolean(options?.reasoningEffort) };
-    if (options?.reasoningEffort && compat.supportsReasoningEffort) {
-      togetherParams.reasoning_effort =
-        model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
+    togetherParams.reasoning = { enabled: reasoningEnabled };
+    if (reasoningEnabled && compat.supportsReasoningEffort) {
+      togetherParams.reasoning_effort = reasoningEffort;
     }
-  } else if (options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
+  } else if (reasoningEnabled && model.reasoning && compat.supportsReasoningEffort) {
     // OpenAI-style reasoning_effort
-    params.reasoning_effort =
-      model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort;
-  } else if (!options?.reasoningEffort && model.reasoning && compat.supportsReasoningEffort) {
-    const offValue = model.thinkingLevelMap?.off;
-    if (typeof offValue === "string") {
-      params.reasoning_effort = offValue;
+    params.reasoning_effort = reasoningEffort;
+  } else if (model.reasoning && compat.supportsReasoningEffort) {
+    if (typeof offReasoningEffort === "string") {
+      params.reasoning_effort = offReasoningEffort;
     }
   }
 
   // OpenRouter provider routing preferences
-  if (model.baseUrl.includes("openrouter.ai") && model.compat?.openRouterRouting) {
-    params.provider = model.compat.openRouterRouting;
+  if (compat.openRouterRouting) {
+    params.provider = compat.openRouterRouting;
   }
 
   // Vercel AI Gateway provider routing preferences
@@ -1337,120 +1420,4 @@ function parseChunkUsage(
   return usage;
 }
 
-/**
- * Detect compatibility settings from provider and baseUrl for known providers.
- * Provider takes precedence over URL-based detection since it's explicitly configured.
- * Returns a fully resolved OpenAICompletionsCompat object with all fields set.
- */
-function detectCompat(model: Model<"openai-completions">): ResolvedOpenAICompletionsCompat {
-  const provider = model.provider;
-  const baseUrl = model.baseUrl;
-
-  const isZai = provider === "zai" || baseUrl.includes("api.z.ai");
-  const isTogether =
-    provider === "together" ||
-    baseUrl.includes("api.together.ai") ||
-    baseUrl.includes("api.together.xyz");
-  const isMoonshot =
-    provider === "moonshotai" || provider === "moonshotai-cn" || baseUrl.includes("api.moonshot.");
-  const isCloudflareWorkersAI =
-    provider === "cloudflare-workers-ai" || baseUrl.includes("api.cloudflare.com");
-  const isCloudflareAiGateway =
-    provider === "cloudflare-ai-gateway" || baseUrl.includes("gateway.ai.cloudflare.com");
-
-  const isNonStandard =
-    provider === "cerebras" ||
-    baseUrl.includes("cerebras.ai") ||
-    provider === "xai" ||
-    baseUrl.includes("api.x.ai") ||
-    isTogether ||
-    baseUrl.includes("chutes.ai") ||
-    baseUrl.includes("deepseek.com") ||
-    isZai ||
-    isMoonshot ||
-    provider === "opencode" ||
-    baseUrl.includes("opencode.ai") ||
-    isCloudflareWorkersAI ||
-    isCloudflareAiGateway;
-
-  const useMaxTokens =
-    baseUrl.includes("chutes.ai") || isMoonshot || isCloudflareAiGateway || isTogether || isZai;
-
-  const isGrok = provider === "xai" || baseUrl.includes("api.x.ai");
-  const isDeepSeek = provider === "deepseek" || baseUrl.includes("deepseek.com");
-  const isXiaomi = provider === "xiaomi" || baseUrl.includes("xiaomimimo.com");
-  const cacheControlFormat =
-    provider === "openrouter" && model.id.startsWith("anthropic/") ? "anthropic" : undefined;
-
-  return {
-    supportsStore: !isNonStandard,
-    supportsDeveloperRole: !isNonStandard,
-    supportsReasoningEffort:
-      !isGrok && !isZai && !isMoonshot && !isTogether && !isCloudflareAiGateway,
-    supportsUsageInStreaming: true,
-    maxTokensField: useMaxTokens ? "max_tokens" : "max_completion_tokens",
-    requiresToolResultName: false,
-    requiresAssistantAfterToolResult: false,
-    requiresThinkingAsText: false,
-    requiresReasoningContentOnAssistantMessages: isDeepSeek || isXiaomi,
-    thinkingFormat: isDeepSeek
-      ? "deepseek"
-      : isXiaomi
-        ? "deepseek"
-        : isZai
-          ? "zai"
-          : isTogether
-            ? "together"
-            : provider === "openrouter" || baseUrl.includes("openrouter.ai")
-              ? "openrouter"
-              : "openai",
-    openRouterRouting: {},
-    vercelGatewayRouting: {},
-    zaiToolStream: false,
-    supportsStrictMode: !isMoonshot && !isTogether && !isCloudflareAiGateway,
-    cacheControlFormat,
-    sendSessionAffinityHeaders: false,
-    supportsPromptCacheKey: false,
-    supportsLongCacheRetention: !(isTogether || isCloudflareWorkersAI || isCloudflareAiGateway),
-  };
-}
-
-/**
- * Get resolved compatibility settings for a model.
- * Uses explicit model.compat if provided, otherwise auto-detects from provider/URL.
- */
-function getCompat(model: Model<"openai-completions">): ResolvedOpenAICompletionsCompat {
-  const detected = detectCompat(model);
-  if (!model.compat) {
-    return detected;
-  }
-
-  return {
-    supportsStore: model.compat.supportsStore ?? detected.supportsStore,
-    supportsDeveloperRole: model.compat.supportsDeveloperRole ?? detected.supportsDeveloperRole,
-    supportsReasoningEffort:
-      model.compat.supportsReasoningEffort ?? detected.supportsReasoningEffort,
-    supportsUsageInStreaming:
-      model.compat.supportsUsageInStreaming ?? detected.supportsUsageInStreaming,
-    maxTokensField: model.compat.maxTokensField ?? detected.maxTokensField,
-    requiresToolResultName: model.compat.requiresToolResultName ?? detected.requiresToolResultName,
-    requiresAssistantAfterToolResult:
-      model.compat.requiresAssistantAfterToolResult ?? detected.requiresAssistantAfterToolResult,
-    requiresThinkingAsText: model.compat.requiresThinkingAsText ?? detected.requiresThinkingAsText,
-    requiresReasoningContentOnAssistantMessages:
-      model.compat.requiresReasoningContentOnAssistantMessages ??
-      detected.requiresReasoningContentOnAssistantMessages,
-    thinkingFormat: model.compat.thinkingFormat ?? detected.thinkingFormat,
-    openRouterRouting: model.compat.openRouterRouting ?? {},
-    vercelGatewayRouting: model.compat.vercelGatewayRouting ?? detected.vercelGatewayRouting,
-    zaiToolStream: model.compat.zaiToolStream ?? detected.zaiToolStream,
-    supportsStrictMode: model.compat.supportsStrictMode ?? detected.supportsStrictMode,
-    cacheControlFormat: model.compat.cacheControlFormat ?? detected.cacheControlFormat,
-    sendSessionAffinityHeaders:
-      model.compat.sendSessionAffinityHeaders ?? detected.sendSessionAffinityHeaders,
-    supportsPromptCacheKey: model.compat.supportsPromptCacheKey ?? detected.supportsPromptCacheKey,
-    supportsLongCacheRetention:
-      model.compat.supportsLongCacheRetention ?? detected.supportsLongCacheRetention,
-  };
-}
 /* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

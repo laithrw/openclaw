@@ -4,8 +4,12 @@ import {
   isHostScopedAgentToolActive,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { buildCodexUserMcpServersThreadConfigPatchForRuntime } from "openclaw/plugin-sdk/codex-mcp-projection";
+import { isIncognitoSessionKey } from "../incognito-session.js";
 import { closeCodexStartupClientBestEffort } from "./attempt-client-cleanup.js";
-import { getCodexAppServerClientInstanceId } from "./client.js";
+import {
+  getCodexAppServerClientInstanceId,
+  resolveCodexAppServerClientInstanceId,
+} from "./client.js";
 import { isSystemAgentOnlyCodexDynamicToolAllowlist } from "./dynamic-tool-profile.js";
 import { buildCodexAppServerConnectionFingerprint } from "./plugin-app-cache-key.js";
 import {
@@ -17,6 +21,7 @@ import { isCodexAppServerProfilerEnabled } from "./profiler-flag.js";
 import { flattenCodexDynamicToolFunctions } from "./protocol.js";
 import {
   assertCodexBindingMayBeReplaced,
+  createCodexSessionGenerationSupersededError,
   hashCodexAppServerBindingFingerprint,
   normalizeCodexAppServerBindingModelProvider,
   reclaimCurrentCodexSessionGeneration,
@@ -65,6 +70,8 @@ import { resolveCodexWebSearchPlan } from "./web-search.js";
 export async function startOrResumeThread(
   params: CodexStartOrResumeThreadParams,
 ): Promise<CodexAppServerThreadLifecycleBinding> {
+  const incognito = isIncognitoSessionKey(params.params.sessionKey);
+  const clientId = resolveCodexAppServerClientInstanceId(params.client);
   const bindingIdentity: CodexAppServerBindingIdentity = sessionBindingIdentity({
     sessionId: params.params.sessionId,
     sessionKey: params.params.sessionKey,
@@ -194,9 +201,7 @@ export async function startOrResumeThread(
         }),
       );
       if (!reclaimed) {
-        throw new Error(
-          `Codex session generation is no longer current: ${bindingIdentity.sessionId}`,
-        );
+        throw createCodexSessionGenerationSupersededError(bindingIdentity.sessionId);
       }
     }
     if (binding?.pendingSupervisionBranch) {
@@ -244,6 +249,7 @@ export async function startOrResumeThread(
         normalizeBindingModelProvider,
         bindingPatch: {
           cwd: params.cwd,
+          ...(clientId ? { clientId } : {}),
           // Supervised threads stay on the native user-home connection. Never
           // persist an outer OpenClaw auth profile onto that private ownership.
           authProfileId: undefined,
@@ -350,8 +356,12 @@ export async function startOrResumeThread(
     const startModelProvider = startModelSelection.modelProvider;
     // Capability read failures use managed search for this turn but must not
     // create a binding that later looks like a confirmed provider-policy change.
+    const transientDelegationRestriction = params.params.delegationCapability === "report_only";
     let preserveExistingBinding =
-      !ringZeroActive && params.nativeProviderWebSearchSupport === "unknown" && !binding?.threadId;
+      transientDelegationRestriction ||
+      (!ringZeroActive &&
+        params.nativeProviderWebSearchSupport === "unknown" &&
+        !binding?.threadId);
     let rotatedContextEngineBinding = false;
     let prebuiltPluginThreadConfig: CodexPluginThreadConfig | undefined;
     const webSearchBindingChanged =
@@ -437,6 +447,16 @@ export async function startOrResumeThread(
         },
       );
       preserveExistingBinding = true;
+      binding = undefined;
+    }
+    if (binding?.threadId && transientDelegationRestriction) {
+      assertCodexBindingMayBeReplaced(binding, "starting a delegation-restricted turn");
+      // Loaded Codex threads ignore resume config overrides. Keep the normal
+      // binding intact and start a transient thread with collaboration disabled.
+      embeddedAgentLog.debug(
+        "codex app-server delegation restricted for turn; starting transient thread",
+        { threadId: binding.threadId },
+      );
       binding = undefined;
     }
     if (binding?.threadId && (binding.contextEngine || contextEngineBinding)) {
@@ -592,6 +612,23 @@ export async function startOrResumeThread(
           );
           await clearCurrentBinding("rotating a stale thread binding");
         }
+      } else if (incognito) {
+        if (binding.clientId && binding.clientId === clientId) {
+          // Ephemeral threads have no cold-resume source; reuse only the live client that started it.
+          params.buildFinalConfigPatch?.({ action: "resume", binding });
+          throwIfAborted();
+          lifecycleTiming.mark("thread-ready");
+          lifecycleTiming.logSummary({
+            runId: params.params.runId,
+            sessionId: params.params.sessionId,
+            sessionKey: params.params.sessionKey,
+            threadId: binding.threadId,
+            action: "resumed",
+          });
+          return { ...binding, lifecycle: { action: "resumed" } };
+        }
+        await clearCurrentBinding("rotating an unavailable ephemeral thread binding");
+        binding = undefined;
       } else {
         const resumed = await resumeExistingCodexThread(params, {
           binding,

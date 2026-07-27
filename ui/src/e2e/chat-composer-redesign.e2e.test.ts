@@ -3,6 +3,7 @@ import { chromium, type Browser } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   canRunPlaywrightChromium,
+  controlUiSessionUrl,
   installMockGateway,
   resolvePlaywrightChromiumExecutablePath,
   startControlUiE2eServer,
@@ -137,11 +138,14 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
       await expect.poll(() => settings.isVisible()).toBe(true);
       await expect.poll(() => splitView.isVisible()).toBe(true);
       await expect
-        .poll(() => splitView.evaluate((node) => node.closest(".chat-floating-toggles") != null))
+        .poll(() => splitView.evaluate((node) => node.closest(".chat-pane__header") != null))
         .toBe(true);
       await expect.poll(() => attach.isVisible()).toBe(true);
       await expect.poll(() => camera.isVisible()).toBe(false);
       await expect.poll(() => voice.isVisible()).toBe(true);
+      await expect
+        .poll(() => page.getByRole("button", { name: "Start video talk" }).count())
+        .toBe(0);
       await expect
         .poll(() =>
           attach.evaluate((node) => node.closest(".agent-chat__composer-input-row") != null),
@@ -176,7 +180,7 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
       await expect.poll(() => contextUsage.locator(".context-ring__detail").count()).toBe(0);
       await expect
         .poll(() => contextUsage.getAttribute("aria-label"))
-        .toBe("Session context usage: 46k of 200k (23%)");
+        .toBe("Thread context usage: 46k of 200k (23%)");
       await expect
         .poll(() =>
           contextUsage.evaluate((node) => node.closest(".agent-chat__composer-meta") != null),
@@ -423,19 +427,15 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
       expect(activeModelBox.x).toBeGreaterThanOrEqual(
         activeSettingsBox.x + activeSettingsBox.width - 1,
       );
-      // The opener lives in the floating toggle cluster pinned to the
-      // top-right corner of the chat area. The cluster's right edge hugs the
-      // corner; the opener itself is the leftmost button in the row.
-      const toggleClusterBox = await page.locator(".chat-floating-toggles").boundingBox();
-      expect(toggleClusterBox).not.toBeNull();
-      if (!toggleClusterBox) {
-        throw new Error("expected the floating toggle cluster to have a layout box");
+      // The opener lives in the always-on pane header at the chat area's top edge.
+      const headerBox = await page.locator(".chat-pane__header").boundingBox();
+      expect(headerBox).not.toBeNull();
+      if (!headerBox) {
+        throw new Error("expected the pane header to have a layout box");
       }
       expect(
         Math.abs(
-          activeChatContentBox.x +
-            activeChatContentBox.width -
-            (toggleClusterBox.x + toggleClusterBox.width),
+          activeChatContentBox.x + activeChatContentBox.width - (headerBox.x + headerBox.width),
         ),
       ).toBeLessThanOrEqual(24);
       expect(Math.abs(activeSplitViewBox.y - activeChatContentBox.y)).toBeLessThanOrEqual(24);
@@ -704,7 +704,7 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
     });
 
     try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Awork%3Amain`);
+      await page.goto(controlUiSessionUrl(server.baseUrl, "agent:work:main"));
       await expect
         .poll(
           async () => {
@@ -779,7 +779,7 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
     });
 
     try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Amain%3Amain`);
+      await page.goto(controlUiSessionUrl(server.baseUrl, "agent:main:main"));
       await gateway.waitForRequest("chat.startup");
       await page.locator("openclaw-chat-pane").evaluate((pane) => {
         (pane as HTMLElement & { sessionKey: string }).sessionKey = "agent:work:main";
@@ -892,7 +892,7 @@ describeControlUiE2e("Control UI chat composer redesign", () => {
     });
 
     try {
-      await page.goto(`${server.baseUrl}chat?session=agent%3Awork%3Amain`);
+      await page.goto(controlUiSessionUrl(server.baseUrl, "agent:work:main"));
       await expect.poll(async () => (await gateway.getRequests("chat.startup")).length).toBe(1);
 
       const composer = page.locator(".agent-chat__input");

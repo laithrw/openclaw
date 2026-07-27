@@ -1,7 +1,9 @@
 // Public outbound delivery queue facade for storage and recovery operations.
 export {
   ackDelivery,
+  claimDeliveryPlatformSendAttempt,
   enqueueDelivery,
+  enqueueDeliveryOnce,
   failDelivery,
   failDeliveryAfterPlatformSend,
   failDeliveryBeforePlatformSend,

@@ -11,9 +11,10 @@ import {
   type SecretInput,
   type SecretInputMode,
 } from "openclaw/plugin-sdk/provider-auth";
-import type {
-  ModelDefinitionConfig,
-  ModelProviderConfig,
+import {
+  selectPreferredLocalModelId,
+  type ModelDefinitionConfig,
+  type ModelProviderConfig,
 } from "openclaw/plugin-sdk/provider-model-shared";
 import { withAgentModelAliases } from "openclaw/plugin-sdk/provider-onboard";
 import {
@@ -43,6 +44,7 @@ import { discoverLmstudioModels, fetchLmstudioModels } from "./models.fetch.js";
 import {
   mapLmstudioWireModelsToConfig,
   type LmstudioModelWire,
+  resolveLmstudioEffectiveContextWindow,
   resolveLmstudioInferenceBase,
 } from "./models.js";
 import {
@@ -65,6 +67,8 @@ type ProviderPromptText = (params: {
 
 type ProviderPromptNote = (message: string, title?: string) => Promise<void> | void;
 type LmstudioDiscoveryResult = Awaited<ReturnType<typeof fetchLmstudioModels>>;
+const LMSTUDIO_APP_GUIDED_MIN_CONTEXT_TOKENS = 16_384;
+
 type LmstudioSetupDiscovery = {
   discovery: LmstudioDiscoveryResult;
   models: ModelDefinitionConfig[];
@@ -344,14 +348,21 @@ function selectDefaultLmstudioModelId(
   if (ids.length === 0) {
     return undefined;
   }
-  return ids.includes(LMSTUDIO_DEFAULT_MODEL_ID) ? LMSTUDIO_DEFAULT_MODEL_ID : ids[0];
+  return ids.includes(LMSTUDIO_DEFAULT_MODEL_ID)
+    ? LMSTUDIO_DEFAULT_MODEL_ID
+    : (selectPreferredLocalModelId(ids) ?? ids[0]);
 }
 
 function collectAppGuidedLmstudioModelIds(discovery: LmstudioDiscoveryResult): Set<string> {
   return new Set(
     discovery.models.flatMap((entry) => {
       const id = entry.key?.trim();
-      return entry.type === "llm" && entry.capabilities?.trained_for_tool_use === true && id
+      if (entry.type !== "llm" || entry.capabilities?.trained_for_tool_use !== true || !id) {
+        return [];
+      }
+      const effectiveContextWindow = resolveLmstudioEffectiveContextWindow(entry);
+      return effectiveContextWindow !== null &&
+        effectiveContextWindow >= LMSTUDIO_APP_GUIDED_MIN_CONTEXT_TOKENS
         ? [id]
         : [];
     }),

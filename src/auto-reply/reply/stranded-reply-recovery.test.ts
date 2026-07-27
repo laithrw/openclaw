@@ -1,18 +1,25 @@
 import { describe, expect, it, vi } from "vitest";
 import { completeFollowupRunLifecycle, markFollowupRunEnqueued } from "./queue/types.js";
-import { buildStrandedReplyRetryFollowupRun } from "./stranded-reply-recovery.js";
+import {
+  buildStrandedReplyRetryFollowupRun,
+  resolveStrandedReplyRecovery,
+} from "./stranded-reply-recovery.js";
 import { createMockFollowupRun } from "./test-helpers.js";
 
 const STRANDED_REPLY_RETRY_MARKER = "stranded-reply-retry";
 
 describe("buildStrandedReplyRetryFollowupRun lifecycle ownership", () => {
-  it("does not share the client turn's queuedLifecycle with the system retry", () => {
+  it("does not share the client turn's turnAdoptionLifecycle with the system retry", () => {
     const onComplete = vi.fn();
     const onEnqueued = vi.fn(() => true);
     const parent = createMockFollowupRun({
       prompt: "user question",
       transcriptPrompt: "user question",
-      queuedLifecycle: { onComplete, onEnqueued },
+      turnAdoptionLifecycle: {
+        onAdopted: async () => {},
+        onSettled: onComplete,
+        onDeferred: onEnqueued,
+      },
       admissionSessionId: "sess-rotated",
       onReplyAdmissionWaitChange: vi.fn(),
     });
@@ -22,7 +29,7 @@ describe("buildStrandedReplyRetryFollowupRun lifecycle ownership", () => {
       sourceReplyDeliveryMode: "message_tool_only",
     });
 
-    expect(retry.queuedLifecycle).toBeUndefined();
+    expect(retry.turnAdoptionLifecycle).toBeUndefined();
     expect(retry.strandedReplyRetry).toBe(true);
     expect(retry.summaryLine).toBe(STRANDED_REPLY_RETRY_MARKER);
     // Session routing stays; only the client-turn lifecycle identity is detached.
@@ -43,5 +50,68 @@ describe("buildStrandedReplyRetryFollowupRun lifecycle ownership", () => {
     expect(onComplete).toHaveBeenCalledTimes(1);
     completeFollowupRunLifecycle(parent);
     expect(onComplete).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("resolveStrandedReplyRecovery", () => {
+  const substantiveFinal =
+    "This reply is substantive enough to look user-facing. It contains a second sentence so the private-final policy treats it as stranded output.";
+
+  it("creates one priority retry for a substantive private final", () => {
+    const base = createMockFollowupRun({ prompt: "question" });
+
+    const recovery = resolveStrandedReplyRecovery({
+      base,
+      finalText: substantiveFinal,
+      sourceReplyDeliveryMode: "message_tool_only",
+      sendPolicyDenied: false,
+      successfulSourceReplyDelivery: false,
+      isHeartbeat: false,
+      isRoomEvent: false,
+    });
+
+    expect(recovery.kind).toBe("retry");
+    if (recovery.kind === "retry") {
+      expect(recovery.run.strandedReplyRetry).toBe(true);
+      expect(recovery.run.disableCollectBatching).toBe(true);
+    }
+  });
+
+  it("returns a diagnostic rather than a second retry", () => {
+    const base = createMockFollowupRun({ prompt: "question", strandedReplyRetry: true });
+
+    const recovery = resolveStrandedReplyRecovery({
+      base,
+      finalText: "",
+      sourceReplyDeliveryMode: "message_tool_only",
+      sendPolicyDenied: false,
+      successfulSourceReplyDelivery: false,
+      isHeartbeat: false,
+      isRoomEvent: false,
+    });
+
+    expect(recovery).toMatchObject({ kind: "diagnostic", warn: false });
+  });
+
+  it.each([
+    { label: "room events", isRoomEvent: true },
+    { label: "heartbeats", isHeartbeat: true },
+    { label: "send-policy denial", sendPolicyDenied: true },
+    { label: "completed delivery", successfulSourceReplyDelivery: true },
+  ])("does not recover $label", (override) => {
+    const base = createMockFollowupRun({ prompt: "question" });
+
+    const recovery = resolveStrandedReplyRecovery({
+      base,
+      finalText: substantiveFinal,
+      sourceReplyDeliveryMode: "message_tool_only",
+      sendPolicyDenied: false,
+      successfulSourceReplyDelivery: false,
+      isHeartbeat: false,
+      isRoomEvent: false,
+      ...override,
+    });
+
+    expect(recovery).toEqual({ kind: "none" });
   });
 });
