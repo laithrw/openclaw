@@ -1,7 +1,5 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import type { AgentToolResult } from "openclaw/plugin-sdk/agent-core";
 import type { AnyAgentTool } from "openclaw/plugin-sdk/core";
@@ -90,6 +88,38 @@ function isSupportedVersion(version: readonly [number, number, number]): boolean
   return true;
 }
 
+function isHealthyDoctorReport(
+  value: unknown,
+  expectedDaemonName: string,
+): value is {
+  schema_version: 1;
+  version: string;
+  healthy: true;
+  require_existing_daemon: true;
+  daemon: { name: string; alive: true; browser_ready: true };
+} {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const schemaVersion = Reflect.get(value, "schema_version");
+  const version = Reflect.get(value, "version");
+  const healthy = Reflect.get(value, "healthy");
+  const requireExistingDaemon = Reflect.get(value, "require_existing_daemon");
+  const daemon = Reflect.get(value, "daemon");
+  return (
+    schemaVersion === 1 &&
+    typeof version === "string" &&
+    healthy === true &&
+    requireExistingDaemon === true &&
+    Boolean(daemon) &&
+    typeof daemon === "object" &&
+    !Array.isArray(daemon) &&
+    Reflect.get(daemon, "name") === expectedDaemonName &&
+    Reflect.get(daemon, "alive") === true &&
+    Reflect.get(daemon, "browser_ready") === true
+  );
+}
+
 function resolveRuntimeIdentity(
   env: NodeJS.ProcessEnv,
 ): Pick<BrowserUseCliRuntime, "runtimeDir" | "daemonName"> | undefined {
@@ -156,11 +186,14 @@ async function withEphemeralRuntimeEnv<T>(params: {
   }
 }
 
-/** Resolve and verify the exact Browser Harness binary and existing daemon before replacement. */
-export function prepareBrowserUseCliRuntime(params: {
+/** Resolve and asynchronously verify the exact Browser Harness binary and existing daemon. */
+export async function prepareBrowserUseCliRuntime(params: {
   workspaceDir: string;
   env?: NodeJS.ProcessEnv;
-}): BrowserUseCliRuntime | undefined {
+  runCommand?: RunCommand;
+  signal?: AbortSignal;
+  assertAuthority?: () => void;
+}): Promise<BrowserUseCliRuntime | undefined> {
   if (process.platform === "win32") {
     return undefined;
   }
@@ -180,7 +213,7 @@ export function prepareBrowserUseCliRuntime(params: {
   }
   let executable: string;
   try {
-    executable = realpathSync(resolved.executable);
+    executable = await realpath(resolved.executable);
   } catch {
     return undefined;
   }
@@ -190,51 +223,58 @@ export function prepareBrowserUseCliRuntime(params: {
     lang: env.LANG ?? "C.UTF-8",
     ...identity,
   };
-  let root: string | undefined;
+  let authorityError: unknown;
   try {
-    root = mkdtempSync(path.join(resolvePreferredOpenClawTmpDir(), "oc-bh-probe-"));
-    const homeDir = path.join(root, "home");
-    const tmpDir = path.join(root, "tmp");
-    mkdirSync(homeDir, { mode: 0o700 });
-    mkdirSync(tmpDir, { mode: 0o700 });
-    const probeEnv = buildRuntimeEnv({
+    const result = await withEphemeralRuntimeEnv({
       runtime,
       workspaceDir: params.workspaceDir,
-      homeDir,
-      tmpDir,
+      run: async (probeEnv) => {
+        try {
+          params.assertAuthority?.();
+        } catch (error) {
+          authorityError = error;
+          throw error;
+        }
+        return await (params.runCommand ?? runCommandWithTimeout)(
+          [executable, "doctor", "--json", "--require-existing-daemon"],
+          {
+            cwd: params.workspaceDir,
+            baseEnv: {},
+            env: probeEnv,
+            timeoutMs: PREFLIGHT_TIMEOUT_MS,
+            signal: params.signal,
+            killProcessTree: true,
+            maxOutputBytes: MAX_CAPTURE_BYTES,
+          },
+        );
+      },
     });
-    const version = spawnSync(executable, ["--version"], {
-      cwd: params.workspaceDir,
-      env: probeEnv,
-      encoding: "utf8",
-      timeout: PREFLIGHT_TIMEOUT_MS,
-      maxBuffer: MAX_CAPTURE_BYTES,
-      windowsHide: true,
-    });
-    const parsedVersion = version.status === 0 ? parseVersion(version.stdout) : undefined;
-    if (!parsedVersion || !isSupportedVersion(parsedVersion)) {
+    if (params.signal?.aborted) {
+      throw params.signal.reason instanceof Error
+        ? params.signal.reason
+        : new Error("Browser Harness readiness check aborted", { cause: params.signal.reason });
+    }
+    if (result.code !== 0 || result.termination !== "exit") {
       return undefined;
     }
-    const daemon = spawnSync(executable, [], {
-      cwd: params.workspaceDir,
-      env: probeEnv,
-      encoding: "utf8",
-      input: "list_tabs()\n",
-      timeout: PREFLIGHT_TIMEOUT_MS,
-      maxBuffer: MAX_CAPTURE_BYTES,
-      windowsHide: true,
-    });
-    return daemon.status === 0 ? runtime : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    if (root) {
-      try {
-        rmSync(root, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup after a bounded readiness probe.
-      }
+    const report: unknown = JSON.parse(result.stdout);
+    if (!isHealthyDoctorReport(report, runtime.daemonName)) {
+      return undefined;
     }
+    const parsedVersion = parseVersion(report.version);
+    return parsedVersion && isSupportedVersion(parsedVersion) ? runtime : undefined;
+  } catch {
+    if (authorityError !== undefined) {
+      throw authorityError instanceof Error
+        ? authorityError
+        : new Error("Browser Harness authority check failed", { cause: authorityError });
+    }
+    if (params.signal?.aborted) {
+      throw params.signal.reason instanceof Error
+        ? params.signal.reason
+        : new Error("Browser Harness readiness check aborted", { cause: params.signal.reason });
+    }
+    return undefined;
   }
 }
 
@@ -271,23 +311,41 @@ function isFailedCommandResult(result: AgentToolResult<unknown> | undefined): bo
 }
 
 export function createBrowserUseCliTool(opts: {
-  runtime: BrowserUseCliRuntime;
   workspaceDir: string;
+  env?: NodeJS.ProcessEnv;
   runCommand?: RunCommand;
+  assertAuthority?: () => void;
+  prepareRuntime?: typeof prepareBrowserUseCliRuntime;
 }): AnyAgentTool {
   const runCommand = opts.runCommand ?? runCommandWithTimeout;
+  const prepareRuntime = async (signal?: AbortSignal) =>
+    await (opts.prepareRuntime ?? prepareBrowserUseCliRuntime)({
+      workspaceDir: opts.workspaceDir,
+      env: opts.env,
+      runCommand,
+      signal,
+      assertAuthority: opts.assertAuthority,
+    });
+  const unavailableResult = (action: string) =>
+    textResult("Browser Harness or its orchestrator-owned daemon is unavailable.", {
+      action,
+      status: "failed",
+      error: "browser_harness_unavailable",
+    });
   const run = async (
+    runtime: BrowserUseCliRuntime,
     action: string,
     code: string,
     timeoutSeconds: number,
     signal?: AbortSignal,
   ): Promise<AgentToolResult<unknown>> =>
     await withEphemeralRuntimeEnv({
-      runtime: opts.runtime,
+      runtime,
       workspaceDir: opts.workspaceDir,
       run: async (env) => {
         const startedAt = Date.now();
-        const result = await runCommand([opts.runtime.executable], {
+        opts.assertAuthority?.();
+        const result = await runCommand([runtime.executable], {
           cwd: opts.workspaceDir,
           input: `${code}\n`,
           baseEnv: {},
@@ -317,9 +375,9 @@ export function createBrowserUseCliTool(opts: {
       const action = typeof input.action === "string" ? input.action : "";
       const timeoutSeconds = readTimeoutSeconds(input.timeoutSeconds);
       if (action === "status" || action === "start") {
-        const probe = await run(action, "list_tabs()", timeoutSeconds, signal);
-        if (isFailedCommandResult(probe)) {
-          return probe;
+        const runtime = await prepareRuntime(signal);
+        if (!runtime) {
+          return unavailableResult(action);
         }
         return textResult(
           "Browser Use Cloud is ready. The run orchestrator owns this persistent browser and its cleanup.",
@@ -337,7 +395,12 @@ export function createBrowserUseCliTool(opts: {
         if (!url) {
           return textResult("action=open requires url.", { action, error: "missing_url" });
         }
+        const runtime = await prepareRuntime(signal);
+        if (!runtime) {
+          return unavailableResult(action);
+        }
         return await run(
+          runtime,
           action,
           `new_tab(${pythonStringLiteral(url)})\nwait_for_load()\nprint(page_info())`,
           timeoutSeconds,
@@ -349,9 +412,17 @@ export function createBrowserUseCliTool(opts: {
         if (!code.trim()) {
           return textResult("action=exec requires code.", { action, error: "missing_code" });
         }
-        return await run(action, code, timeoutSeconds, signal);
+        const runtime = await prepareRuntime(signal);
+        if (!runtime) {
+          return unavailableResult(action);
+        }
+        return await run(runtime, action, code, timeoutSeconds, signal);
       }
       if (action === "screenshot") {
+        const runtime = await prepareRuntime(signal);
+        if (!runtime) {
+          return unavailableResult(action);
+        }
         const screenshotDir = path.join(opts.workspaceDir, ".openclaw", "browser");
         const screenshotPath = path.join(
           screenshotDir,
@@ -365,6 +436,7 @@ export function createBrowserUseCliTool(opts: {
             path: screenshotPath,
             write: async (safePath) => {
               captureResult = await run(
+                runtime,
                 action,
                 `capture_screenshot(${pythonStringLiteral(safePath)}, full=${fullPage ? "True" : "False"})`,
                 timeoutSeconds,
@@ -380,11 +452,14 @@ export function createBrowserUseCliTool(opts: {
             path: result,
             details: { action, orchestratorOwned: true, media: { outbound: false } },
           });
-        } catch {
+        } catch (error) {
           if (signal?.aborted) {
             throw signal.reason instanceof Error
               ? signal.reason
               : new Error("Browser screenshot aborted", { cause: signal.reason });
+          }
+          if (!captureResult) {
+            throw error;
           }
           return textResult(
             "The browser screenshot failed. Inspect the page with action=exec, then retry screenshot.",

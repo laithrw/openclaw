@@ -38,12 +38,13 @@ async function createFixture() {
       termination: "exit" as const,
     };
   });
+  const prepareRuntime = vi.fn<typeof prepareBrowserUseCliRuntime>(async () => runtime);
   const tool = createBrowserUseCliTool({
-    runtime,
     workspaceDir,
     runCommand: runCommand as never,
+    prepareRuntime,
   });
-  return { runCommand, runtime, tool, workspaceDir };
+  return { prepareRuntime, runCommand, runtime, tool, workspaceDir };
 }
 
 describe("Browser Use CLI tool", () => {
@@ -80,31 +81,29 @@ describe("Browser Use CLI tool", () => {
   it.each(["status", "start"] as const)(
     "validates Browser Harness and the daemon before reporting %s ready",
     async (action) => {
-      const { runCommand, tool } = await createFixture();
+      const { prepareRuntime, runCommand, tool } = await createFixture();
 
       await expect(tool.execute(`${action}-1`, { action })).resolves.toMatchObject({
         details: { action, orchestratorOwned: true },
       });
-      const options = runCommand.mock.calls[0]?.[1] as unknown as { input?: string };
-      expect(options.input).toBe("list_tabs()\n");
+      expect(prepareRuntime).toHaveBeenCalledOnce();
+      expect(runCommand).not.toHaveBeenCalled();
     },
   );
 
   it("returns a failed daemon probe and reports ready only after recovery", async () => {
-    const { runCommand, tool } = await createFixture();
-    runCommand.mockResolvedValueOnce({
-      stdout: "probe failed",
-      stderr: "sensitive diagnostic",
-      code: 1,
-      signal: null,
-      killed: false,
-      termination: "exit",
-    });
+    const { prepareRuntime, tool } = await createFixture();
+    prepareRuntime.mockResolvedValueOnce(undefined);
 
     const failed = await tool.execute("status-failed", { action: "status" });
     expect(failed).toMatchObject({
-      content: [{ type: "text", text: "probe failed\nsensitive diagnostic" }],
-      details: { action: "status", status: "failed", exitCode: 1 },
+      content: [
+        {
+          type: "text",
+          text: "Browser Harness or its orchestrator-owned daemon is unavailable.",
+        },
+      ],
+      details: { action: "status", status: "failed", error: "browser_harness_unavailable" },
     });
     await expect(tool.execute("status-recovered", { action: "status" })).resolves.toMatchObject({
       content: [
@@ -138,7 +137,7 @@ describe("Browser Use CLI tool", () => {
     await fs.mkdir(binDir, { recursive: true });
     await fs.writeFile(
       executable,
-      `#!/bin/sh\nif [ "$1" = "--version" ]; then printf '0.1.10\\n'; exit 0; fi\n[ -f ${JSON.stringify(readyPath)} ] || exit 9\ninput=$(cat)\n[ "$input" = "list_tabs()" ]\n`,
+      `#!/bin/sh\n[ "$1" = "doctor" ] || exit 8\n[ "$2" = "--json" ] || exit 8\n[ "$3" = "--require-existing-daemon" ] || exit 8\n[ -f ${JSON.stringify(readyPath)} ] || exit 9\nprintf '{"schema_version":1,"version":"0.1.10","healthy":true,"require_existing_daemon":true,"daemon":{"name":"eval_browser","alive":true,"browser_ready":true}}\\n'\n`,
       { mode: 0o755 },
     );
     const env = {
@@ -147,13 +146,26 @@ describe("Browser Use CLI tool", () => {
       BU_NAME: "eval_browser",
     };
 
-    expect(prepareBrowserUseCliRuntime({ workspaceDir, env })).toBeUndefined();
+    await expect(prepareBrowserUseCliRuntime({ workspaceDir, env })).resolves.toBeUndefined();
     await fs.writeFile(readyPath, "ready");
-    expect(prepareBrowserUseCliRuntime({ workspaceDir, env })).toMatchObject({
+    await expect(prepareBrowserUseCliRuntime({ workspaceDir, env })).resolves.toMatchObject({
       executable: await fs.realpath(executable),
       runtimeDir: env.BH_RUNTIME_DIR,
       daemonName: env.BU_NAME,
     });
+
+    const runCommand = vi.fn();
+    await expect(
+      prepareBrowserUseCliRuntime({
+        workspaceDir,
+        env,
+        runCommand,
+        assertAuthority: () => {
+          throw new Error("authority revoked");
+        },
+      }),
+    ).rejects.toThrow("authority revoked");
+    expect(runCommand).not.toHaveBeenCalled();
   });
 
   it("fails preflight for invalid daemon identity and old Browser Harness", async () => {
@@ -161,15 +173,19 @@ describe("Browser Use CLI tool", () => {
     const binDir = path.join(workspaceDir, "bin");
     const executable = path.join(binDir, "browser-harness");
     await fs.mkdir(binDir, { recursive: true });
-    await fs.writeFile(executable, "#!/bin/sh\nprintf '0.1.9\\n'\n", { mode: 0o755 });
+    await fs.writeFile(
+      executable,
+      '#!/bin/sh\nprintf \'{"schema_version":1,"version":"0.1.9","healthy":true,"require_existing_daemon":true,"daemon":{"name":"eval_browser","alive":true,"browser_ready":true}}\\n\'\n',
+      { mode: 0o755 },
+    );
 
-    expect(
+    await expect(
       prepareBrowserUseCliRuntime({
         workspaceDir,
         env: { PATH: `${binDir}:/usr/bin:/bin`, BH_RUNTIME_DIR: "relative", BU_NAME: "bad name" },
       }),
-    ).toBeUndefined();
-    expect(
+    ).resolves.toBeUndefined();
+    await expect(
       prepareBrowserUseCliRuntime({
         workspaceDir,
         env: {
@@ -178,6 +194,34 @@ describe("Browser Use CLI tool", () => {
           BU_NAME: "eval_browser",
         },
       }),
-    ).toBeUndefined();
+    ).resolves.toBeUndefined();
+  });
+
+  it("rechecks authority immediately before browser process I/O", async () => {
+    const { runtime, workspaceDir } = await createFixture();
+    const assertAuthority = vi.fn();
+    const runCommand = vi.fn(async () => ({
+      stdout:
+        '{"schema_version":1,"version":"0.1.10","healthy":true,"require_existing_daemon":true,"daemon":{"name":"eval_browser","alive":true,"browser_ready":true}}',
+      stderr: "",
+      code: 0,
+      signal: null,
+      killed: false,
+      termination: "exit" as const,
+    }));
+    const prepareRuntime = vi.fn(async () => runtime);
+    const tool = createBrowserUseCliTool({
+      workspaceDir,
+      runCommand: runCommand as never,
+      prepareRuntime,
+      assertAuthority,
+    });
+
+    await tool.execute("exec-authority", { action: "exec", code: "print(page_info())" });
+
+    expect(assertAuthority).toHaveBeenCalledOnce();
+    expect(assertAuthority.mock.invocationCallOrder[0]).toBeLessThan(
+      runCommand.mock.invocationCallOrder[0]!,
+    );
   });
 });

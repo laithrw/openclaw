@@ -68,6 +68,49 @@ Defaults need both `plugins.entries.browser.enabled` **and** `browser.enabled=tr
 
 Browser config changes require a Gateway restart so the plugin can re-register its service.
 
+## Browser Harness takeover (trusted orchestrators)
+
+Trusted source-build and evaluation orchestrators can replace the model-visible
+native `browser` tool with Browser Harness CLI 3.0 while preserving the bundled
+Browser plugin and its native fallback. This path is experimental, default-off,
+and reuses an already-running orchestrator-owned daemon; OpenClaw never creates
+or stops a Cloud browser for it.
+
+The orchestrator must first install `browser-harness >= 0.1.10`, start and own
+the named daemon, and verify it with:
+
+```bash
+browser-harness doctor --json --require-existing-daemon
+```
+
+Then start OpenClaw with all three values:
+
+```bash
+export BH_ORCHESTRATOR_EXISTING_DAEMON=1
+export BH_RUNTIME_DIR=/absolute/path/to/browser-harness-runtime
+export BU_NAME=orchestrator_daemon_name
+```
+
+The replacement is eligible only for an unsandboxed workspace when final tool
+policy retains both `browser` and `exec`, gateway host execution is configured
+for approval-free `full`/`off` operation, and the host approvals document still
+allows it. OpenClaw rechecks that authority immediately before every Browser
+Harness process launch. If policy removes `exec`, OpenClaw keeps the native
+same-name Browser tool instead; a browser deny still removes the tool entirely.
+
+Before each Browser Harness action, OpenClaw asynchronously runs the strict JSON
+doctor command above with a five-second deadline, an isolated minimal
+environment, and the exact `BH_RUNTIME_DIR`/`BU_NAME` identity. It requires a
+healthy, browser-ready existing daemon and pins the real executable path before
+the action. A failed check returns `browser_harness_unavailable` and performs no
+browser action. Repair or restart the orchestrator-owned daemon and retry. To
+return to native Browser control, unset `BH_ORCHESTRATOR_EXISTING_DAEMON` and
+restart OpenClaw.
+
+Do not enable this flag for ordinary interactive installs, self-provisioned
+Cloud sessions, local Chrome discovery, sandboxed agents, or a daemon whose
+lifecycle OpenClaw is expected to own.
+
 ## Agent guidance
 
 Tool-profile note: `tools.profile: "coding"` includes `web_search` and

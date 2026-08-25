@@ -62,6 +62,8 @@ export type AnyAgentTool = Omit<AgentTool, "execute"> &
     requiredClientCaps?: string[];
     /** Host execution equivalent; exposed only when final policy retains approval-free exec. */
     requiresApprovalFreeHostExec?: true;
+    /** Bind the core-owned live authority check that must guard every host process launch. */
+    bindApprovalFreeHostExecAuthority?: (assertAuthority: () => void) => AnyAgentTool;
     /** Same-name capability-free fallback selected only after final tool policy. */
     approvalFreeHostExecFallback?: AnyAgentTool;
     /** Recreate this descriptor for each tool surface instead of caching it. */

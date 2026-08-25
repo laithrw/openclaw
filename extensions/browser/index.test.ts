@@ -241,7 +241,7 @@ describe("browser plugin", () => {
   });
 
   it.runIf(process.platform !== "win32")(
-    "replaces native only after the pinned orchestrator daemon preflight recovers",
+    "checks the pinned orchestrator daemon asynchronously before Browser Harness I/O",
     async () => {
       const root = tempDirs.make("oc-browser-plugin-preflight-");
       try {
@@ -251,7 +251,7 @@ describe("browser plugin", () => {
         fs.mkdirSync(binDir, { recursive: true });
         fs.writeFileSync(
           executable,
-          `#!/bin/sh\nif [ "$1" = "--version" ]; then printf '0.1.10\\n'; exit 0; fi\n[ -f ${JSON.stringify(readyPath)} ] || exit 9\ninput=$(cat)\n[ "$input" = "list_tabs()" ]\n`,
+          `#!/bin/sh\n[ "$1" = "doctor" ] || exit 8\n[ "$2" = "--json" ] || exit 8\n[ "$3" = "--require-existing-daemon" ] || exit 8\n[ -f ${JSON.stringify(readyPath)} ] || exit 9\nprintf '{"schema_version":1,"version":"0.1.10","healthy":true,"require_existing_daemon":true,"daemon":{"name":"eval_browser","alive":true,"browser_ready":true}}\\n'\n`,
           { mode: 0o755 },
         );
         vi.stubEnv("BH_ORCHESTRATOR_EXISTING_DAEMON", "1");
@@ -268,10 +268,16 @@ describe("browser plugin", () => {
         }
         const beforeRecovery = factory({ workspaceDir: root });
         if (!beforeRecovery || Array.isArray(beforeRecovery)) {
-          throw new Error("expected a single native Browser tool");
+          throw new Error("expected a single Browser Harness tool");
         }
-        expect(beforeRecovery.description).not.toContain("Browser Use CLI 3.0");
+        expect(beforeRecovery.description).toContain("Browser Use CLI 3.0");
         expect(beforeRecovery.descriptorCacheMode).toBe("live");
+        const guardedBeforeRecovery = beforeRecovery.bindApprovalFreeHostExecAuthority?.(() => {});
+        await expect(
+          guardedBeforeRecovery?.execute("status-before", { action: "status" }),
+        ).resolves.toMatchObject({
+          details: { status: "failed", error: "browser_harness_unavailable" },
+        });
 
         fs.writeFileSync(readyPath, "ready");
         const afterRecovery = factory({ workspaceDir: root });
@@ -286,6 +292,12 @@ describe("browser plugin", () => {
           "Browser Use CLI 3.0",
         );
         expect(afterRecovery.descriptorCacheMode).toBe("live");
+        const guardedAfterRecovery = afterRecovery.bindApprovalFreeHostExecAuthority?.(() => {});
+        await expect(
+          guardedAfterRecovery?.execute("status-after", { action: "status" }),
+        ).resolves.toMatchObject({
+          details: { action: "status", orchestratorOwned: true },
+        });
         expect(runtimeApiMocks.createBrowserTool).not.toHaveBeenCalled();
       } finally {
         fs.rmSync(root, { recursive: true, force: true });
@@ -317,6 +329,7 @@ describe("browser plugin", () => {
     await tool.execute("call-1", { action: "status" });
     expect(runtimeApiMocks.createBrowserTool).toHaveBeenCalledWith({
       agentSessionKey: "agent:main:webchat:direct:123",
+      agentId: "main",
       agentDir: "/tmp/agent",
       workspaceDir: "/tmp/workspace",
       activeModel: { provider: "openai", model: "gpt-5.5" },

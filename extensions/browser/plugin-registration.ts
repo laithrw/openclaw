@@ -31,11 +31,7 @@ import {
   createBrowserToolSchema,
   resolveBrowserToolCapabilities,
 } from "./src/browser-tool.schema.js";
-import {
-  createBrowserUseCliTool,
-  prepareBrowserUseCliRuntime,
-  type BrowserUseCliRuntime,
-} from "./src/browser-use-cli-tool.js";
+import { createBrowserUseCliTool } from "./src/browser-use-cli-tool.js";
 import {
   BrowserUseCliToolSchema,
   describeBrowserUseCliTool,
@@ -87,6 +83,7 @@ function createLazyBrowserTool(
     sandboxBridgeUrl?: string;
     allowHostControl?: boolean;
     agentSessionKey?: string;
+    agentId?: string;
     agentDir?: string;
     workspaceDir?: string;
     activeModel?: {
@@ -145,8 +142,8 @@ function createLazyBrowserTool(
 }
 
 function createLazyBrowserUseCliTool(params: {
-  runtime: BrowserUseCliRuntime;
   workspaceDir: string;
+  assertAuthority?: () => void;
 }): AnyAgentTool {
   let tool: AnyAgentTool | undefined;
   return {
@@ -159,6 +156,8 @@ function createLazyBrowserUseCliTool(params: {
       tool ??= createBrowserUseCliTool(params);
       return await tool.execute(toolCallId, args, signal, onUpdate);
     },
+    bindApprovalFreeHostExecAuthority: (assertAuthority) =>
+      createLazyBrowserUseCliTool({ ...params, assertAuthority }),
   };
 }
 
@@ -166,6 +165,7 @@ function createBrowserToolOptions(ctx: OpenClawPluginToolContext): {
   sandboxBridgeUrl?: string;
   allowHostControl?: boolean;
   agentSessionKey?: string;
+  agentId?: string;
   agentDir?: string;
   workspaceDir?: string;
   activeModel?: {
@@ -187,6 +187,7 @@ function createBrowserToolOptions(ctx: OpenClawPluginToolContext): {
       ? { allowHostControl: ctx.browser.allowHostControl }
       : {}),
     ...(ctx.sessionKey ? { agentSessionKey: ctx.sessionKey } : {}),
+    ...(ctx.agentId ? { agentId: ctx.agentId } : {}),
     ...(ctx.agentDir ? { agentDir: ctx.agentDir } : {}),
     ...(ctx.workspaceDir ? { workspaceDir: ctx.workspaceDir } : {}),
     ...(ctx.activeModel?.provider || ctx.activeModel?.modelId
@@ -305,14 +306,9 @@ export function registerBrowserPlugin(api: OpenClawPluginApi) {
     const nativeTool = createLazyBrowserTool(createBrowserToolOptions(ctx), config);
     if (useOrchestratorBrowserUseCli) {
       nativeTool.descriptorCacheMode = "live";
-      const runtime =
-        ctx.workspaceDir && !ctx.sandboxed
-          ? prepareBrowserUseCliRuntime({ workspaceDir: ctx.workspaceDir })
-          : undefined;
-      if (runtime) {
+      if (ctx.workspaceDir && !ctx.sandboxed) {
         const browserUseCliTool = createLazyBrowserUseCliTool({
-          runtime,
-          workspaceDir: ctx.workspaceDir!,
+          workspaceDir: ctx.workspaceDir,
         });
         browserUseCliTool.requiresApprovalFreeHostExec = true;
         browserUseCliTool.approvalFreeHostExecFallback = nativeTool;

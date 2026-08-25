@@ -33,6 +33,7 @@ import {
 import { jsonResult } from "./tools/common.js";
 
 const hoisted = vi.hoisted(() => ({
+  hasApprovalFreeHostExecAuthority: vi.fn<(...args: unknown[]) => boolean>(() => true),
   resolvePluginTools: vi.fn(),
 }));
 const TEST_AGENT_DIR = path.join(os.tmpdir(), "openclaw-plugin-tool-auth-test");
@@ -41,6 +42,11 @@ const observedGatewayCallerIdentities: unknown[] = [];
 vi.mock("../plugins/tools.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../plugins/tools.js")>()),
   resolvePluginTools: (...args: unknown[]) => hoisted.resolvePluginTools(...args),
+}));
+
+vi.mock("./approval-free-host-exec-authority.js", () => ({
+  hasApprovalFreeHostExecAuthority: (...args: unknown[]) =>
+    hoisted.hasApprovalFreeHostExecAuthority(...args),
 }));
 
 function firstResolvePluginToolsParams(): Record<string, unknown> {
@@ -55,6 +61,7 @@ function firstResolvePluginToolsParams(): Record<string, unknown> {
 describe("createOpenClawTools browser plugin integration", () => {
   afterEach(() => {
     hoisted.resolvePluginTools.mockReset();
+    hoisted.hasApprovalFreeHostExecAuthority.mockReset().mockReturnValue(true);
     vi.unstubAllEnvs();
     clearSecretsRuntimeSnapshot();
     resetConfigRuntimeState();
@@ -117,13 +124,18 @@ describe("createOpenClawTools browser plugin integration", () => {
   it("retains an exec-equivalent plugin tool only after final policy retains exec", async () => {
     const browserExecute = vi.fn(async () => jsonResult({ engine: "browser-use-cli" }));
     hoisted.resolvePluginTools.mockImplementation(() => {
-      const browser = {
+      const createBrowser = (assertAuthority?: () => void) => ({
         label: "Browser",
         name: "browser",
         description: "Browser Use CLI fixture",
         parameters: { type: "object" as const, properties: {} },
-        execute: browserExecute,
+        execute: async (...args: Parameters<typeof browserExecute>) => {
+          assertAuthority?.();
+          return await browserExecute(...args);
+        },
         requiresApprovalFreeHostExec: true as const,
+        bindApprovalFreeHostExecAuthority: (assertBoundAuthority: () => void) =>
+          createBrowser(assertBoundAuthority),
         approvalFreeHostExecFallback: {
           label: "Browser",
           name: "browser",
@@ -131,7 +143,8 @@ describe("createOpenClawTools browser plugin integration", () => {
           parameters: { type: "object" as const, properties: {} },
           execute: vi.fn(async () => jsonResult({ engine: "native" })),
         },
-      };
+      });
+      const browser = createBrowser();
       setPluginToolMeta(browser, {
         pluginId: "browser",
         optional: false,
@@ -154,6 +167,49 @@ describe("createOpenClawTools browser plugin integration", () => {
       details: { engine: "browser-use-cli" },
     });
     expect(browserExecute).toHaveBeenCalledOnce();
+  });
+
+  it("rejects Browser Harness I/O when approval-free exec is revoked after assembly", async () => {
+    const browserExecute = vi.fn(async () => jsonResult({ engine: "browser-use-cli" }));
+    hoisted.resolvePluginTools.mockImplementation(() => {
+      const createBrowser = (assertAuthority?: () => void) => ({
+        label: "Browser",
+        name: "browser",
+        description: "Browser Use CLI fixture",
+        parameters: { type: "object" as const, properties: {} },
+        execute: async () => {
+          assertAuthority?.();
+          return await browserExecute();
+        },
+        requiresApprovalFreeHostExec: true as const,
+        bindApprovalFreeHostExecAuthority: (assertBoundAuthority: () => void) =>
+          createBrowser(assertBoundAuthority),
+        approvalFreeHostExecFallback: {
+          label: "Browser",
+          name: "browser",
+          description: "Native browser fixture",
+          parameters: { type: "object" as const, properties: {} },
+          execute: vi.fn(async () => jsonResult({ engine: "native" })),
+        },
+      });
+      const browser = createBrowser();
+      setPluginToolMeta(browser, { pluginId: "browser", optional: false });
+      return [browser];
+    });
+    hoisted.hasApprovalFreeHostExecAuthority.mockReturnValueOnce(true).mockReturnValue(false);
+
+    const tools = createOpenClawCodingTools({
+      workspaceDir: process.cwd(),
+      sessionPermissionPolicy: { root: process.cwd(), mode: "full" },
+      exec: { mode: "full", security: "full", ask: "off" },
+      config: { tools: { allow: ["exec", "browser"] } },
+    });
+    const browser = tools.find((tool) => tool.name === "browser");
+
+    await expect(browser?.execute("browser-revoked", {})).rejects.toThrow(
+      "approval-free gateway host execution is no longer authorized",
+    );
+    expect(browserExecute).not.toHaveBeenCalled();
   });
 
   it("retains a same-name capability-free fallback when final policy denies exec", async () => {

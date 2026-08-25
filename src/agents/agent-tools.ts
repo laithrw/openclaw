@@ -32,6 +32,7 @@ import type { SkillSnapshot, SkillUsagePath } from "../skills/types.js";
 import type { SkillWorkshopRunOptions } from "../skills/workshop/types.js";
 import { resolveGatewayMessageChannel } from "../utils/message-channel.js";
 import type { OperationalRunInstanceRef } from "./admitted-run-context.js";
+import { bindAgentToolSourceExecutionGuard } from "./agent-tool-source-execution-guard.js";
 import type { ToolOutcomeObserver } from "./agent-tools.before-tool-call.js";
 import { finalizeAgentTools } from "./agent-tools.finalize.js";
 import { filterToolsByMessageProvider } from "./agent-tools.message-provider-policy.js";
@@ -787,6 +788,19 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
             allowHostBrowserControl: sandbox ? sandbox.browserAllowHostControl : true,
             agentSessionKey: options?.sessionKey,
             runId: options?.runId,
+            execSession: sessionPermissionPolicy
+              ? { permissionMode: sessionPermissionPolicy.mode }
+              : undefined,
+            execOverrides: {
+              host: options?.exec?.host ?? execConfig.host,
+              mode: effectiveExecPolicy.mode,
+              security: effectiveExecPolicy.security,
+              ask: effectiveExecPolicy.ask,
+              node: options?.exec?.node ?? execConfig.node,
+            },
+            approvalReviewerDeviceIds: options?.approvalReviewerDeviceId
+              ? [options.approvalReviewerDeviceId]
+              : undefined,
             runSessionKey: options?.runSessionKey,
             agentChannel: resolveGatewayMessageChannel(
               options?.messageChannel ?? options?.messageProvider,
@@ -967,12 +981,41 @@ function createOpenClawCodingToolsInternal(options?: OpenClawCodingToolsOptions)
   );
   const approvalFreeExecRetained =
     approvalFreeHostExecAuthorized && authorizedTools.some((tool) => tool.name === "exec");
+  const assertApprovalFreeHostExecAuthority = () => {
+    if (
+      !includeShellTools ||
+      sandbox ||
+      process.platform === "win32" ||
+      (configuredExecHost !== undefined &&
+        configuredExecHost !== "auto" &&
+        configuredExecHost !== "gateway") ||
+      !hasApprovalFreeHostExecAuthority({
+        agentId,
+        mode: effectiveExecPolicy.mode,
+        security: effectiveExecPolicy.security,
+        ask: effectiveExecPolicy.ask,
+        bypassHostApprovalFloors: sessionCoreToolPolicy?.bypassHostApprovalFloors,
+      })
+    ) {
+      throw new Error("approval-free gateway host execution is no longer authorized");
+    }
+  };
   authorizedTools = authorizedTools.flatMap((tool) => {
     if (tool.requiresApprovalFreeHostExec !== true) {
       return [tool];
     }
     if (approvalFreeExecRetained) {
-      return [tool];
+      const bindAuthority = tool.bindApprovalFreeHostExecAuthority;
+      const meta = getPluginToolMeta(tool);
+      if (!bindAuthority || !meta) {
+        return [];
+      }
+      const bound = bindAuthority(assertApprovalFreeHostExecAuthority);
+      if (bound.name !== tool.name) {
+        return [];
+      }
+      setPluginToolMeta(bound, meta);
+      return [bindAgentToolSourceExecutionGuard(bound, assertApprovalFreeHostExecAuthority)];
     }
     const fallback = tool.approvalFreeHostExecFallback;
     const meta = getPluginToolMeta(tool);

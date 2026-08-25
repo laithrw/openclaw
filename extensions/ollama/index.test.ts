@@ -1,6 +1,10 @@
 import { expectDefined } from "@openclaw/normalization-core";
 import type { ProviderAuthMethod } from "openclaw/plugin-sdk/plugin-entry";
 import { createTestPluginApi } from "openclaw/plugin-sdk/plugin-test-api";
+import {
+  capturePluginRegistration,
+  createPluginRuntimeMock,
+} from "openclaw/plugin-sdk/plugin-test-runtime";
 import { clearLiveCatalogCacheForTests } from "openclaw/plugin-sdk/provider-catalog-shared";
 // Ollama tests cover index plugin behavior.
 import { createRequireRecord } from "openclaw/plugin-sdk/test-fixtures";
@@ -125,7 +129,7 @@ function registerProvidersWithPluginConfig(pluginConfig: Record<string, unknown>
       source: "test",
       config: {},
       pluginConfig,
-      runtime: {} as never,
+      runtime: createPluginRuntimeMock(),
       registerProvider: registerProviderMock,
     }),
   );
@@ -145,6 +149,12 @@ function registerOllamaCloudProvider() {
 }
 
 describe("ollama tool-schema compatibility", () => {
+  it("registers local and cloud providers without accessing the inactive LLM runtime", () => {
+    const captured = capturePluginRegistration(plugin);
+
+    expect(captured.providers.map((provider) => provider.id)).toEqual(["ollama-cloud", "ollama"]);
+  });
+
   it("registers llama.cpp GBNF projection for local and cloud providers", () => {
     for (const provider of registerProvidersWithPluginConfig({})) {
       expect(provider).toMatchObject({
@@ -461,6 +471,7 @@ describe("ollama plugin", () => {
         id: "ollama",
         name: "Ollama",
         source: "test",
+        runtime: createPluginRuntimeMock(),
         registerNodeHostCommand,
         registerNodeInvokePolicy,
         registerTool,
@@ -491,6 +502,7 @@ describe("ollama plugin", () => {
         name: "Ollama",
         source: "test",
         pluginConfig: { nodeInference: { enabled: false } },
+        runtime: createPluginRuntimeMock(),
         registerNodeHostCommand,
         registerNodeInvokePolicy,
         registerTool,
@@ -2043,33 +2055,36 @@ describe("ollama plugin", () => {
     },
   );
 
-  it("treats custom 127/8 Ollama providers as loopback for implicit discovery", async () => {
-    const provider = registerProvider();
-    mockDiscoveredOllamaProvider([], { once: true });
+  it.each(["127.0.0.2", "[::ffff:127.0.0.2]", "[::ffff:7f00:2]"])(
+    "treats custom 127/8 Ollama provider %s as loopback for implicit discovery",
+    async (hostname) => {
+      const provider = registerProvider();
+      mockDiscoveredOllamaProvider([], { once: true });
 
-    const result = await provider.catalog.run({
-      config: {
-        models: {
-          providers: {
-            "ollama-alt-local": {
-              api: "ollama",
-              baseUrl: "http://127.0.0.2:11434",
-              models: [{ id: "llama3.2", name: "Llama 3.2" }],
+      const result = await provider.catalog.run({
+        config: {
+          models: {
+            providers: {
+              "ollama-alt-local": {
+                api: "ollama",
+                baseUrl: `http://${hostname}:11434`,
+                models: [{ id: "llama3.2", name: "Llama 3.2" }],
+              },
             },
           },
         },
-      },
-      env: { NODE_ENV: "development", OLLAMA_API_KEY: "ollama-live" },
-      resolveProviderApiKey: () => ({ apiKey: "ollama-live" }),
-    } as never);
+        env: { NODE_ENV: "development", OLLAMA_API_KEY: "ollama-live" },
+        resolveProviderApiKey: () => ({ apiKey: "ollama-live" }),
+      } as never);
 
-    const resultProvider = requireRecord(result?.provider, "catalog provider");
-    expect(resultProvider.baseUrl).toBe("http://127.0.0.1:11434");
-    expect(resultProvider.api).toBe("ollama");
-    expect(buildOllamaProviderMock).toHaveBeenCalledWith(undefined, {
-      quiet: false,
-    });
-  });
+      const resultProvider = requireRecord(result?.provider, "catalog provider");
+      expect(resultProvider.baseUrl).toBe("http://127.0.0.1:11434");
+      expect(resultProvider.api).toBe("ollama");
+      expect(buildOllamaProviderMock).toHaveBeenCalledWith(undefined, {
+        quiet: false,
+      });
+    },
+  );
 
   it.each([
     {
@@ -2450,6 +2465,37 @@ describe("ollama plugin", () => {
     expect(requireConfiguredStreamParams().providerBaseUrl).toBe(expectedBaseUrl);
   });
 
+  it("preserves the configured provider key for local-service acquisition", () => {
+    const provider = registerProvider();
+    provider.createStreamFn?.({
+      config: {
+        models: {
+          providers: {
+            "Ollama-GPU": {
+              api: "ollama",
+              baseUrl: "http://127.0.0.1:11435",
+              models: [],
+            },
+          },
+        },
+      },
+      model: {
+        id: "llama3.2",
+        provider: "ollama-gpu",
+        api: "ollama",
+      },
+      provider: "ollama-gpu",
+    } as never);
+
+    expect(requireConfiguredStreamParams()).toMatchObject({
+      providerBaseUrl: "http://127.0.0.1:11435",
+      localService: {
+        providerId: "Ollama-GPU",
+        acquire: expect.any(Function),
+      },
+    });
+  });
+
   it.each([
     {
       name: "wraps native Ollama payloads with top-level think=false when thinking is off",
@@ -2531,7 +2577,7 @@ describe("ollama plugin", () => {
         source: "test",
         config: {},
         pluginConfig: {},
-        runtime: {} as never,
+        runtime: createPluginRuntimeMock(),
         registerProvider() {},
         registerMediaUnderstandingProvider(provider) {
           mediaProviders.push(provider);
