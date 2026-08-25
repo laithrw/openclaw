@@ -86,6 +86,28 @@ describe("agent exec configless workspace ownership", () => {
     }
   });
 
+  it("extends a selected agent profile without replacing its deny policy", () => {
+    const config = buildExecRunConfig({
+      base: {
+        agents: {
+          entries: { ops: { tools: { profile: "minimal", deny: ["write", "browser"] } } },
+        },
+      },
+      cwd: "/run/here",
+      agentId: "ops",
+      opts: { alsoAllowTool: ["browser"] },
+    });
+
+    expect(config.agents?.entries?.ops?.tools).toMatchObject({
+      profile: "minimal",
+      alsoAllow: ["browser"],
+      deny: ["write", "browser"],
+    });
+    expect(resolveEffectiveToolPolicy({ config, agentId: "ops" }).agentPolicy?.deny).toContain(
+      "browser",
+    );
+  });
+
   it.each([
     {
       name: "strict allowlists",

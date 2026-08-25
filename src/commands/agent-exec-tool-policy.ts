@@ -88,7 +88,7 @@ export function resolveAgentExecRequestedToolPolicies(params: {
     selectedAgentRequestedToolPolicy: resolveRequestedToolPolicy({
       policy: selectedAgentTools,
       requestedTools,
-      allowImplicitAlsoAllow: false,
+      allowImplicitAlsoAllow: selectedAgentTools !== undefined,
     }),
   };
 }

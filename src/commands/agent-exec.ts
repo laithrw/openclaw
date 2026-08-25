@@ -272,18 +272,19 @@ function exitCodeForEnvelope(envelope: AgentExecEnvelope): 0 | 1 | 2 {
 function normalizeCodeMode(
   value: AgentExecCliOptions["codeMode"],
 ): false | "auto" | true | undefined {
-  switch (value) {
-    case undefined:
-      return undefined;
-    case "direct":
-      return false;
-    case "auto":
-      return "auto";
-    case "code":
-      return true;
-    default:
-      throw new Error("--code-mode must be one of direct, auto, code.");
+  if (value === undefined) {
+    return undefined;
   }
+  if (value === "direct") {
+    return false;
+  }
+  if (value === "auto") {
+    return "auto";
+  }
+  if (value === "code") {
+    return true;
+  }
+  throw new Error("--code-mode must be one of direct, auto, code.");
 }
 
 /**
@@ -652,9 +653,8 @@ export async function agentExecCommand(
         before: envBeforeConfigLoad,
         after: envAfterConfigLoad,
       });
-    const { resolveAgentDir, resolveAmbientOwnerAgentId } =
-      await import("../agents/agent-scope-config.js");
-    const execAgentId = resolveAmbientOwnerAgentId(baseConfig, undefined, {
+    const agentScope = await import("../agents/agent-scope-config.js");
+    const execAgentId = agentScope.resolveAmbientOwnerAgentId(baseConfig, undefined, {
       surface: "agent exec",
       hint: "Set agents.defaults.systemAgent.agentId.",
     });
@@ -674,11 +674,10 @@ export async function agentExecCommand(
     // reads `baseConfig` rather than `runConfig` because the run config
     // deliberately strips agent directories to keep run state ephemeral, while
     // credential ownership must still follow the operator's configuration.
-    // Computed before the environment repoints the state dir so the unconfigured
-    // case still resolves against the real one.
+    // Computed before the environment repoints state so the unconfigured case stays real.
     // Auth, session keys, and SQLite ownership must share one resolved owner.
     // Splitting these paths can select an agent's store but emit a `main` key.
-    const storedAuthAgentDir = resolveAgentDir(baseConfig, execAgentId);
+    const storedAuthAgentDir = agentScope.resolveAgentDir(baseConfig, execAgentId);
     restoreEnvironment = setAgentExecEnvironment({ stateDir, cwd });
     runtimePaths = await import("../config/paths.js");
     runtimePaths.pinRuntimePaths();
