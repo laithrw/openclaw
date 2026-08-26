@@ -91,6 +91,21 @@ export BH_RUNTIME_DIR=/absolute/path/to/browser-harness-runtime
 export BU_NAME=orchestrator_daemon_name
 ```
 
+Set these values in the environment of the OpenClaw gateway process itself,
+before that process starts. Browser backend selection is sampled once when the
+Browser plugin registers and remains fixed for that process lifetime; changing
+the flag in another shell, or after startup, has no effect. For a service
+manager or container, add the three values to the service/container environment
+and restart the gateway. For a direct shell launch, an equivalent one-shot form
+is:
+
+```bash
+BH_ORCHESTRATOR_EXISTING_DAEMON=1 \
+BH_RUNTIME_DIR=/absolute/path/to/browser-harness-runtime \
+BU_NAME=orchestrator_daemon_name \
+openclaw gateway
+```
+
 The replacement is eligible only for an unsandboxed workspace when final tool
 policy retains both `browser` and `exec`, gateway host execution is configured
 for approval-free `full`/`off` operation, and the host approvals document still

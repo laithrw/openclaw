@@ -240,6 +240,55 @@ describe("browser plugin", () => {
     });
   });
 
+  it("samples Browser Harness activation once at plugin registration", () => {
+    vi.stubEnv("BH_ORCHESTRATOR_EXISTING_DAEMON", "1");
+    const enabledRegistration = createApi();
+    registerBrowserPlugin(enabledRegistration.api);
+    const enabledFactory = mockCallArg(enabledRegistration.registerTool);
+
+    vi.stubEnv("BH_ORCHESTRATOR_EXISTING_DAEMON", "0");
+    const disabledRegistration = createApi();
+    registerBrowserPlugin(disabledRegistration.api);
+    const disabledFactory = mockCallArg(disabledRegistration.registerTool);
+
+    if (typeof enabledFactory !== "function" || typeof disabledFactory !== "function") {
+      throw new Error("expected browser plugin to register tool factories");
+    }
+    const enabledTool = enabledFactory({ workspaceDir: "/tmp/openclaw-browser-enabled" });
+    vi.stubEnv("BH_ORCHESTRATOR_EXISTING_DAEMON", "1");
+    const disabledTool = disabledFactory({ workspaceDir: "/tmp/openclaw-browser-disabled" });
+    if (
+      !enabledTool ||
+      Array.isArray(enabledTool) ||
+      !disabledTool ||
+      Array.isArray(disabledTool)
+    ) {
+      throw new Error("expected each browser factory to return one tool");
+    }
+
+    expect(enabledTool.description).toContain("Browser Use CLI 3.0");
+    expect(disabledTool.description).not.toContain("Browser Use CLI 3.0");
+  });
+
+  it("keeps native Browser for sandboxed or workspace-less runs", () => {
+    vi.stubEnv("BH_ORCHESTRATOR_EXISTING_DAEMON", "1");
+    const { api, registerTool } = createApi();
+    registerBrowserPlugin(api);
+    const factory = mockCallArg(registerTool);
+    if (typeof factory !== "function") {
+      throw new Error("expected browser plugin to register a tool factory");
+    }
+
+    for (const context of [{ workspaceDir: "/tmp/sandboxed", sandboxed: true }, {}]) {
+      const tool = factory(context);
+      if (!tool || Array.isArray(tool)) {
+        throw new Error("expected browser factory to return one native tool");
+      }
+      expect(tool.description).not.toContain("Browser Use CLI 3.0");
+      expect(tool.requiresApprovalFreeHostExec).toBeUndefined();
+    }
+  });
+
   it.runIf(process.platform !== "win32")(
     "checks the pinned orchestrator daemon asynchronously before Browser Harness I/O",
     async () => {
