@@ -3,9 +3,11 @@ import { formatErrorMessage } from "../../../infra/errors.js";
 import {
   resolveSettledTurnFinalizationText,
   RetryableSettledTurnFinalizationAttemptError,
+  SettledTurnFinalizationAttemptError,
 } from "../../harness/settled-turn-finalization-result.js";
 import type {
   AgentHarness,
+  AgentHarnessAttemptResult,
   AgentHarnessSettledTurnFinalizationResult,
 } from "../../harness/types.js";
 import { log } from "../logger.js";
@@ -107,36 +109,51 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
     `settled post-tool turn lacked a final answer: runId=${runParams.runId} sessionId=${runParams.sessionId} ` +
       `provider=${errorContext.provider}/${errorContext.model} — running isolated finalization`,
   );
+  const finalizationDeadline = AbortSignal.timeout(DEFAULT_SETTLED_FINALIZATION_TIMEOUT_MS);
+  const finalizationAbortSignal = input.finalization.preparedAttempt.abortSignal
+    ? AbortSignal.any([input.finalization.preparedAttempt.abortSignal, finalizationDeadline])
+    : finalizationDeadline;
+  const accountFinalizationAttempt = (finalizationAttempt: AgentHarnessAttemptResult) => {
+    mergeUsageIntoAccumulator(
+      input.terminalBase.usageAccumulator,
+      finalizationAttempt.attemptUsage,
+    );
+    mergeAttemptRunStatsIntoAccumulator(input.terminalBase.usageAccumulator, finalizationAttempt);
+  };
   try {
     const runFinalization = async () =>
       await runPreparedSettledTurnFinalization({
         attempt: input.finalization.preparedAttempt,
+        abortSignal: finalizationAbortSignal,
         settledAttempt: initial.attempt,
         harness: input.finalization.harness,
         prompt,
         noteLaneTaskProgress: input.finalization.noteLaneTaskProgress,
       });
     let finalization;
-    try {
-      finalization = await runFinalization();
-    } catch (error) {
-      if (
-        !(error instanceof RetryableSettledTurnFinalizationAttemptError) ||
-        input.finalization.preparedAttempt.abortSignal?.aborted
-      ) {
-        throw error;
+    for (let attemptIndex = 0; ; attemptIndex += 1) {
+      try {
+        finalization = await runFinalization();
+        accountFinalizationAttempt(finalization.attempt);
+        break;
+      } catch (error) {
+        if (error instanceof SettledTurnFinalizationAttemptError) {
+          accountFinalizationAttempt(error.attempt);
+        }
+        if (
+          !(error instanceof RetryableSettledTurnFinalizationAttemptError) ||
+          attemptIndex > 0 ||
+          finalizationAbortSignal.aborted
+        ) {
+          throw error;
+        }
+        log.warn(
+          `settled-turn finalization hit a transient provider failure: runId=${runParams.runId} ` +
+            `sessionId=${runParams.sessionId} provider=${errorContext.provider}/${errorContext.model} — retrying once`,
+        );
       }
-      mergeUsageIntoAccumulator(input.terminalBase.usageAccumulator, error.attempt.attemptUsage);
-      mergeAttemptRunStatsIntoAccumulator(input.terminalBase.usageAccumulator, error.attempt);
-      log.warn(
-        `settled-turn finalization hit a transient provider failure: runId=${runParams.runId} ` +
-          `sessionId=${runParams.sessionId} provider=${errorContext.provider}/${errorContext.model} — retrying once`,
-      );
-      finalization = await runFinalization();
     }
     attempt = finalization.attempt;
-    mergeUsageIntoAccumulator(input.terminalBase.usageAccumulator, attempt.attemptUsage);
-    mergeAttemptRunStatsIntoAccumulator(input.terminalBase.usageAccumulator, attempt);
     lastRunPromptUsage = attempt.attemptUsage ?? lastRunPromptUsage;
     if (finalization.outcome === "empty") {
       log.warn(
@@ -184,6 +201,17 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
         finalization.outcome === "empty" ? ("completed-empty" as const) : ("answered" as const),
     };
   } catch (error) {
+    // Failed finalization keeps the settled terminal but still reports every
+    // model attempt consumed by the bounded recovery operation.
+    prepared = prepareEmbeddedRunTerminal({
+      ...input.terminalBase,
+      attempt,
+      currentAttemptCompletedAssistant: initial.currentAttemptCompletedAssistant,
+      sessionIdUsed: initial.sessionIdUsed,
+      sessionFileUsed: initial.sessionFileUsed,
+      lastRunPromptUsage,
+      terminalState: initial.terminalState,
+    });
     log.warn(
       `settled-turn finalization failed closed: runId=${runParams.runId} sessionId=${runParams.sessionId} ` +
         `provider=${errorContext.provider}/${errorContext.model} error=${formatErrorMessage(error)}`,
@@ -199,20 +227,17 @@ export async function prepareTerminalWithSettledTurnFinalization(input: {
 
 async function runPreparedSettledTurnFinalization(input: {
   attempt: EmbeddedRunAttemptParams;
+  abortSignal: AbortSignal;
   settledAttempt: EmbeddedRunAttemptWithReceiptEvidence;
   harness: AgentHarness;
   prompt: string;
   noteLaneTaskProgress: () => void;
 }): Promise<{ outcome: "answered" | "empty"; attempt: EmbeddedRunAttemptWithReceiptEvidence }> {
   return await withEmbeddedRunLaneProgressHeartbeat(input.noteLaneTaskProgress, async () => {
-    const finalizationDeadline = AbortSignal.timeout(DEFAULT_SETTLED_FINALIZATION_TIMEOUT_MS);
-    const abortSignal = input.attempt.abortSignal
-      ? AbortSignal.any([input.attempt.abortSignal, finalizationDeadline])
-      : finalizationDeadline;
     const finalization = await runEmbeddedSettledTurnFinalizationWithBackend(
       {
         ...input.attempt,
-        abortSignal,
+        abortSignal: input.abortSignal,
         operation: "settled-tool-finalization",
         prompt: input.prompt,
         disableTools: true,

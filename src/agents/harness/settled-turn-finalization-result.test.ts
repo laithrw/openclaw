@@ -6,6 +6,7 @@ import {
   assertSettledTurnFinalizationResult,
   projectSettledTurnFinalizationAttemptResult,
   RetryableSettledTurnFinalizationAttemptError,
+  SettledTurnFinalizationAttemptError,
 } from "./settled-turn-finalization-result.js";
 import type { AgentHarnessSettledTurnFinalizationResult } from "./types.js";
 
@@ -178,14 +179,23 @@ describe("assertSettledTurnFinalizationResult", () => {
   });
 
   it("does not retry a non-transient prompt failure", () => {
-    expect(() =>
-      projectSettledTurnFinalizationAttemptResult(
-        successfulAttempt({
-          terminal: { kind: "failed", source: "prompt", error: new Error("invalid API key") },
-          currentAttemptCompletedAssistant: undefined,
-        }),
-      ),
-    ).toThrow("did not complete successfully");
+    const attempt = successfulAttempt({
+      terminal: { kind: "failed", source: "prompt", error: new Error("invalid API key") },
+      currentAttemptCompletedAssistant: undefined,
+    });
+    let projectedError: unknown;
+
+    expect(() => projectSettledTurnFinalizationAttemptResult(attempt)).toThrow(
+      "did not complete successfully",
+    );
+    try {
+      projectSettledTurnFinalizationAttemptResult(attempt);
+    } catch (error) {
+      projectedError = error;
+    }
+    expect(projectedError).toBeInstanceOf(SettledTurnFinalizationAttemptError);
+    expect(projectedError).not.toBeInstanceOf(RetryableSettledTurnFinalizationAttemptError);
+    expect((projectedError as SettledTurnFinalizationAttemptError).attempt).toBe(attempt);
   });
 
   it("does not retry a failed full attempt that contains a completed assistant", () => {

@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getReplyPayloadMetadata } from "../../../auto-reply/reply-payload.js";
 import { createTestAdmittedRunContext } from "../../admitted-run-context.test-support.js";
-import { RetryableSettledTurnFinalizationAttemptError } from "../../harness/settled-turn-finalization-result.js";
+import {
+  RetryableSettledTurnFinalizationAttemptError,
+  SettledTurnFinalizationAttemptError,
+} from "../../harness/settled-turn-finalization-result.js";
 import {
   buildEmbeddedRunnerAssistant,
   makeEmbeddedRunnerAttempt,
@@ -320,6 +323,8 @@ describe("prepareTerminalWithSettledTurnFinalization", () => {
 
   it("retries one transient capability-free provider failure and accounts for it", async () => {
     const attempt = settledFailedAttempt();
+    const deadline = new AbortController();
+    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
     const failedAttempt = makeEmbeddedRunnerAttempt({
       terminal: { kind: "timeout", phase: "prompt", source: "idle" },
       currentAttemptCompletedAssistant: undefined,
@@ -339,11 +344,76 @@ describe("prepareTerminalWithSettledTurnFinalization", () => {
     const result = await prepareTerminalWithSettledTurnFinalization(finalizationInput(attempt));
 
     expect(backendMocks.runSettledFinalization).toHaveBeenCalledTimes(2);
+    expect(timeoutSpy).toHaveBeenCalledOnce();
+    expect(backendMocks.runSettledFinalization.mock.calls[0]?.[0].abortSignal).toBe(
+      backendMocks.runSettledFinalization.mock.calls[1]?.[0].abortSignal,
+    );
     expect(result.finalizationOutcome).toBe("answered");
     expect(result.prepared.payloadsWithToolMedia?.[0]).toMatchObject({
       text: "Recovered final answer.",
     });
     expect(result.prepared.agentMeta).toMatchObject({ assistantTurns: 3 });
     expect(result.prepared.agentMeta?.usage).toMatchObject({ input: 10, output: 2 });
+  });
+
+  it("accounts for both transient attempts when the retry is exhausted", async () => {
+    const attempt = settledFailedAttempt();
+    const firstFailedAttempt = makeEmbeddedRunnerAttempt({
+      terminal: { kind: "timeout", phase: "prompt", source: "idle" },
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: { input: 10, output: 2, total: 12 },
+      assistantTurns: 1,
+    });
+    const secondFailedAttempt = makeEmbeddedRunnerAttempt({
+      terminal: { kind: "timeout", phase: "prompt", source: "idle" },
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: { input: 20, output: 3, total: 23 },
+      assistantTurns: 2,
+    });
+    backendMocks.runSettledFinalization
+      .mockRejectedValueOnce(new RetryableSettledTurnFinalizationAttemptError(firstFailedAttempt))
+      .mockRejectedValueOnce(new RetryableSettledTurnFinalizationAttemptError(secondFailedAttempt));
+
+    const result = await prepareTerminalWithSettledTurnFinalization(finalizationInput(attempt));
+
+    expect(backendMocks.runSettledFinalization).toHaveBeenCalledTimes(2);
+    expect(result.finalizationOutcome).toBe("failed");
+    expect(result.prepared.agentMeta).toMatchObject({
+      assistantTurns: 4,
+      usage: { input: 30, output: 5, total: 35 },
+    });
+  });
+
+  it("accounts for an exhausted retry that becomes non-retryable", async () => {
+    const attempt = settledFailedAttempt();
+    const transientAttempt = makeEmbeddedRunnerAttempt({
+      terminal: { kind: "timeout", phase: "prompt", source: "idle" },
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: { input: 10, output: 2, total: 12 },
+      assistantTurns: 1,
+    });
+    const rejectedAttempt = makeEmbeddedRunnerAttempt({
+      terminal: { kind: "failed", source: "prompt", error: new Error("invalid API key") },
+      currentAttemptCompletedAssistant: undefined,
+      attemptUsage: { input: 20, output: 3, total: 23 },
+      assistantTurns: 2,
+    });
+    backendMocks.runSettledFinalization
+      .mockRejectedValueOnce(new RetryableSettledTurnFinalizationAttemptError(transientAttempt))
+      .mockRejectedValueOnce(
+        new SettledTurnFinalizationAttemptError(
+          "Settled-turn finalization attempt did not complete successfully",
+          rejectedAttempt,
+        ),
+      );
+
+    const result = await prepareTerminalWithSettledTurnFinalization(finalizationInput(attempt));
+
+    expect(backendMocks.runSettledFinalization).toHaveBeenCalledTimes(2);
+    expect(result.finalizationOutcome).toBe("failed");
+    expect(result.prepared.agentMeta).toMatchObject({
+      assistantTurns: 4,
+      usage: { input: 30, output: 5, total: 35 },
+    });
   });
 });

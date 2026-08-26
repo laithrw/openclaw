@@ -14,14 +14,22 @@ import type {
   AgentHarnessSettledTurnFinalizationResult,
 } from "./types.js";
 
-/** Carries a capability-free transient finalizer attempt into its one safe retry. */
-export class RetryableSettledTurnFinalizationAttemptError extends Error {
+/** Preserves a completed harness attempt when projecting finalization fails closed. */
+export class SettledTurnFinalizationAttemptError extends Error {
   readonly attempt: AgentHarnessAttemptResult;
 
-  constructor(attempt: AgentHarnessAttemptResult) {
-    super("Settled-turn finalization hit a transient provider failure");
-    this.name = "RetryableSettledTurnFinalizationAttemptError";
+  constructor(message: string, attempt: AgentHarnessAttemptResult, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "SettledTurnFinalizationAttemptError";
     this.attempt = attempt;
+  }
+}
+
+/** Carries a capability-free transient finalizer attempt into its one safe retry. */
+export class RetryableSettledTurnFinalizationAttemptError extends SettledTurnFinalizationAttemptError {
+  constructor(attempt: AgentHarnessAttemptResult) {
+    super("Settled-turn finalization hit a transient provider failure", attempt);
+    this.name = "RetryableSettledTurnFinalizationAttemptError";
   }
 }
 
@@ -137,7 +145,10 @@ export function projectSettledTurnFinalizationAttemptResult(
     (result.successfulCronAdds ?? 0) > 0 ||
     result.yieldDetected;
   if (hasCapabilityActivity) {
-    throw new Error("Settled-turn finalization attempt reported capability activity");
+    throw new SettledTurnFinalizationAttemptError(
+      "Settled-turn finalization attempt reported capability activity",
+      result,
+    );
   }
   if (
     (result.compactionCount ?? 0) > 0 ||
@@ -147,7 +158,10 @@ export function projectSettledTurnFinalizationAttemptResult(
     result.codexAppServerFailure ||
     result.cloudCodeAssistFormatError
   ) {
-    throw new Error("Settled-turn finalization attempt did not complete successfully");
+    throw new SettledTurnFinalizationAttemptError(
+      "Settled-turn finalization attempt did not complete successfully",
+      result,
+    );
   }
   if (
     !result.currentAttemptCompletedAssistant &&
@@ -159,25 +173,37 @@ export function projectSettledTurnFinalizationAttemptResult(
     throw new RetryableSettledTurnFinalizationAttemptError(result);
   }
   if (terminal.kind !== "ok") {
-    throw new Error("Settled-turn finalization attempt did not complete successfully");
+    throw new SettledTurnFinalizationAttemptError(
+      "Settled-turn finalization attempt did not complete successfully",
+      result,
+    );
   }
   const assistant = result.currentAttemptCompletedAssistant;
   if (!assistant) {
-    throw new Error("Settled-turn finalization attempt returned no completed assistant message");
+    throw new SettledTurnFinalizationAttemptError(
+      "Settled-turn finalization attempt returned no completed assistant message",
+      result,
+    );
   }
-  return assertSettledTurnFinalizationResult({
-    assistant,
-    ...(result.attemptUsage ? { usage: result.attemptUsage } : {}),
-    ...(result.assistantTranscriptOwned
-      ? {
-          assistantTranscriptOwned: true,
-          ...(result.assistantTranscriptIdempotencyKey
-            ? { assistantTranscriptIdempotencyKey: result.assistantTranscriptIdempotencyKey }
-            : {}),
-        }
-      : result.lastAssistantTextMessageIndex !== undefined
-        ? { assistantMessageIndex: result.lastAssistantTextMessageIndex }
-        : {}),
-    ...(result.diagnosticTrace ? { diagnosticTrace: result.diagnosticTrace } : {}),
-  });
+  try {
+    return assertSettledTurnFinalizationResult({
+      assistant,
+      ...(result.attemptUsage ? { usage: result.attemptUsage } : {}),
+      ...(result.assistantTranscriptOwned
+        ? {
+            assistantTranscriptOwned: true,
+            ...(result.assistantTranscriptIdempotencyKey
+              ? { assistantTranscriptIdempotencyKey: result.assistantTranscriptIdempotencyKey }
+              : {}),
+          }
+        : result.lastAssistantTextMessageIndex !== undefined
+          ? { assistantMessageIndex: result.lastAssistantTextMessageIndex }
+          : {}),
+      ...(result.diagnosticTrace ? { diagnosticTrace: result.diagnosticTrace } : {}),
+    });
+  } catch (error) {
+    throw new SettledTurnFinalizationAttemptError(formatErrorMessage(error), result, {
+      cause: error,
+    });
+  }
 }
